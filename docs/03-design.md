@@ -288,8 +288,10 @@ Clicking the **Confirm** button sends `preview_id` **directly** to `atomic_persi
 5. Compute `requested_amount_inr = round((requested_amount_brl + (requested_freight_brl if claim_freight else 0.0)) * fx_rate_used, 2)`.
 6. Compute `cumulative_order_refund_inr = COALESCE(SUM(COALESCE(approved_amount_inr, requested_amount_inr)), 0) + requested_amount_inr` for `order_id` where `status IN ('approved', 'approved_without_freight', 'pending_approval')` (includes **requested freight** in the INR total).
 7. Route outcome:
-   - If `is_damaged = 1` and `claim_freight = 1` **OR** `cumulative_order_refund_inr > 5000` → **`status = 'pending_approval'`**, `approval_type = 'human'`, `approved_* = NULL`.
-   - Otherwise → **`status = 'approved'`**, `approval_type = 'auto'`, `approved_* = requested_*`.
+   - If product has **no category** → **`status = 'pending_approval'`**, `approval_type = 'human'`, `reason_code = 'missing_category'`, `approved_* = NULL`.
+   - Else if `is_damaged = 1` and `claim_freight = 1` → **`status = 'pending_approval'`**, `approval_type = 'human'`, `reason_code = 'damage_freight_claim'`, `approved_* = NULL`.
+   - Else if `cumulative_order_refund_inr > 5000` → **`status = 'pending_approval'`**, `approval_type = 'human'`, `reason_code = 'above_threshold'`, `approved_* = NULL`.
+   - Otherwise → **`status = 'approved'`**, `approval_type = 'auto'`, `reason_code = 'auto_approved'`, `approved_* = requested_*`.
 8. `INSERT INTO refunds ...;`
 9. `COMMIT;`
 
