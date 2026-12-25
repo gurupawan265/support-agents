@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "support-system"
+version = "0.1.0"
+description = "Multi-agent e-commerce customer support system (Google ADK 2.x + LiteLLM + OpenRouter)"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "google-adk==2.17.1",
+    "litellm==1.106.2",
+    "mcp==2.4.1",
+    "pydantic==2.14.4",
+    "python-dotenv==1.2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
