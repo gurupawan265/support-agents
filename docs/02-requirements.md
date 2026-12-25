@@ -139,12 +139,10 @@ All checks below execute sequentially in plain Python. The LLM **collects parame
 2. **Order status:** `order_status == 'delivered'`. Otherwise → **INELIGIBLE** for automated refund (see Section 7 for `shipped` / dispute escalation).
 3. **Return window:** `delivered_date` exists and `0 <= (DEMO_TODAY - delivered_date).days <= 30`. Otherwise → **INELIGIBLE** (`outside_return_window`).
    *(Note: if `DEMO_TODAY < delivered_date`, treat as `invalid_reference_date` / ineligible and flag config.)*
-4. **Excluded categories:** Item's English category is **not** in:
-   - `health_beauty`
-   - `perfumery`
-   - `food_drink`
-   - `watches_gifts`
-   *(Action note: verify exact spellings in `product_category_name_translation.csv` during Phase 3 ingestion.)*
+4. **Category check:**
+   - If the item's English category is in the excluded list (`health_beauty`, `perfumery`, `food_drink`, `watches_gifts`) → **INELIGIBLE** (`excluded_category`).
+   - If the product has **no category** (`NULL` or empty `product_category_name` / missing translation) → **requires human approval** (`pending_approval`, `reason_code = 'missing_category'`) **if all other checks pass**.
+   *(Verified exact spellings against `product_category_name_translation.csv` in Phase 3 Task 2; 610 of 32,951 products have no category.)*
 5. **Duplicate & rejected-item check:** No existing record in `refunds` with status in `('approved', 'pending_approval', 'rejected')` for the same `(order_id, order_item_id)` or full order.
    - If `approved` or `pending_approval` → **DENY** (`duplicate_refund`).
    - If `rejected` → **DENY** (`already_rejected_appeal_only`) and offer A2A escalation to appeal.
@@ -170,6 +168,7 @@ All checks below execute sequentially in plain Python. The LLM **collects parame
 | Yes | ≠ `delivered` | Any | Any | Any | Any | Any | **Ineligible** (explain; escalate if dispute/lost) |
 | Yes | `delivered` | No | Any | Any | Any | Any | **Ineligible** (`outside_return_window`) |
 | Yes | `delivered` | Yes | Yes | Any | Any | Any | **Ineligible** (`excluded_category`) |
+| Yes | `delivered` | Yes | No (missing) | None | Any | Any | **Pause** (`pending_approval`, `missing_category`) |
 | Yes | `delivered` | Yes | No | `approved` / `pending_approval` | Any | Any | **Deny** (`duplicate_refund`) |
 | Yes | `delivered` | Yes | No | `rejected` | Any | Any | **Deny** (`already_rejected_appeal_only`; offer A2A appeal) |
 | Yes | `delivered` | Yes | No | None | **Yes** | Any | **Pause** (`pending_approval`, human decides freight) |
