@@ -19,6 +19,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from pydantic import BaseModel
 
+from support_system.a2a_escalation.client import A2AEscalationClient, EscalationResult
 from support_system.agents.llm import (
     make_litellm_model,
     sanitize_untrusted,
@@ -64,9 +65,13 @@ from support_system.rules.refund_rules import (
 MAX_DRAFT_RETRIES = 1
 
 FIXED_ESCALATION_TEMPLATE = (
-    "I can't answer or resolve this directly with our automated tools. "
-    "I've prepared this request for human escalation (A2A Escalation service — "
-    "Task 7 stub; trigger: {trigger})."
+    "Your request has been escalated to human support "
+    "(synthetic demo ticket **`{ticket_id}`**, status: `{status}`)."
+)
+
+ESCALATION_FAILED_TEMPLATE = (
+    "Our escalation service is currently unavailable. "
+    "**No ticket was created.** Please try again shortly."
 )
 
 REFUND_STUB_MESSAGE = (
@@ -100,6 +105,7 @@ class WorkflowResult:
     trace: tuple[AgentTraceEntry, ...] = field(default_factory=tuple)
     preview_id: str | None = None
     refund_status: str | None = None
+    ticket_id: str | None = None
 
 
 class SupportWorkflow:
@@ -110,6 +116,7 @@ class SupportWorkflow:
         *,
         settings: Settings,
         refunds_db_path: Path = DEFAULT_REFUNDS_DB_PATH,
+        escalation_client: Any | None = None,
         retriever: Any | None = None,
         policies_dir: Path = Path("policies"),
         agent_runner: Callable[[Any, str], Any] | None = None,
@@ -117,6 +124,10 @@ class SupportWorkflow:
     ) -> None:
         self.settings = settings
         self.refunds_db_path = refunds_db_path
+        self.escalation_client = escalation_client or A2AEscalationClient(
+            base_url=settings.escalation_a2a_url,
+            s2s_token=settings.internal_s2s_token.get_secret_value(),
+        )
         self.policies_dir = policies_dir
         self._retriever = retriever
         self._agent_runner = agent_runner
@@ -239,15 +250,59 @@ class SupportWorkflow:
         errors: list[str],
         trace: list[AgentTraceEntry],
         *,
+        session: CustomerSession | None = None,
+        user_message: str = "",
+        order_id: str | None = None,
+        refund_id: str | None = None,
         route: str = "escalate",
         retries_used: int = 0,
     ) -> WorkflowResult:
+        """Call standalone A2A Escalation service; fixed template bypasses reviewer."""
+        if session is None or self.escalation_client is None:
+            return WorkflowResult(
+                route=route,
+                answer=ESCALATION_FAILED_TEMPLATE,
+                model_calls=call_counter["count"],
+                latency_s=round(time.perf_counter() - start, 2),
+                escalated=False,
+                review_approved=None,
+                retries_used=retries_used,
+                errors=tuple(errors),
+                trace=tuple(trace),
+            )
+
+        esc: EscalationResult = await self.escalation_client.escalate(
+            customer_unique_id=session.customer_unique_id,
+            trigger_code=trigger,
+            message=user_message or f"Escalation triggered: {trigger}",
+            order_id=order_id,
+            refund_id=refund_id,
+        )
+        call_counter["count"] += esc.model_calls
+        if esc.ok and esc.ticket_id:
+            return WorkflowResult(
+                route=route,
+                answer=FIXED_ESCALATION_TEMPLATE.format(
+                    ticket_id=esc.ticket_id, status=esc.status or "open"
+                ),
+                model_calls=call_counter["count"],
+                latency_s=round(time.perf_counter() - start, 2),
+                escalated=True,
+                review_approved=None,
+                retries_used=retries_used,
+                errors=tuple(errors),
+                trace=tuple(trace),
+                ticket_id=esc.ticket_id,
+            )
+
+        if esc.error:
+            errors.append(esc.error)
         return WorkflowResult(
             route=route,
-            answer=FIXED_ESCALATION_TEMPLATE.format(trigger=trigger),
+            answer=ESCALATION_FAILED_TEMPLATE,
             model_calls=call_counter["count"],
             latency_s=round(time.perf_counter() - start, 2),
-            escalated=True,
+            escalated=False,
             review_approved=None,
             retries_used=retries_used,
             errors=tuple(errors),
@@ -328,7 +383,8 @@ class SupportWorkflow:
             )
         except Exception:  # noqa: BLE001
             return await self._escalate_stub(
-                "ESC-08_router_error", start, call_counter, errors, trace
+                "ESC-08_router_error", start, call_counter, errors, trace,
+                session=session, user_message=user_message,
             )
 
         decision: RouteDecision = parse_router_decision(router_raw)
@@ -345,7 +401,8 @@ class SupportWorkflow:
                 )
             except Exception:  # noqa: BLE001
                 return await self._escalate_stub(
-                    "ESC-08_refund_extract_error", start, call_counter, errors, trace, route="refund"
+                    "ESC-08_refund_extract_error", start, call_counter, errors, trace,
+                    session=session, user_message=user_message, route="refund",
                 )
 
             params = parse_refund_params(params_raw)
@@ -429,7 +486,8 @@ class SupportWorkflow:
                 "ESC-02_appeal" if decision.intent == "appeal" else f"ESC-01_{decision.reason}"
             )
             return await self._escalate_stub(
-                trigger, start, call_counter, errors, trace, route=decision.intent
+                trigger, start, call_counter, errors, trace,
+                session=session, user_message=user_message, route=decision.intent,
             )
 
         citations: tuple[str, ...] = ()
@@ -439,7 +497,8 @@ class SupportWorkflow:
             ret = self._get_retriever().retrieve(user_message)
             if not ret.found or not ret.chunks:
                 return await self._escalate_stub(
-                    "ESC-06_no_policy_match", start, call_counter, errors, trace, route="policy"
+                    "ESC-06_no_policy_match", start, call_counter, errors, trace,
+                    session=session, user_message=user_message, route="policy",
                 )
             citations = tuple(rc.chunk.citation for rc in ret.chunks)
             formatted_chunks = "\n\n".join(
@@ -477,7 +536,8 @@ class SupportWorkflow:
             )
         except Exception:  # noqa: BLE001
             return await self._escalate_stub(
-                "ESC-08_specialist_error", start, call_counter, errors, trace, route=decision.intent
+                "ESC-08_specialist_error", start, call_counter, errors, trace,
+                session=session, user_message=user_message, route=decision.intent,
             )
 
         if decision.intent == "order":
@@ -489,7 +549,8 @@ class SupportWorkflow:
 
         if decision.intent == "policy" and draft.lstrip().startswith(UNANSWERABLE_MARKER):
             return await self._escalate_stub(
-                "ESC-06_policy_unanswerable", start, call_counter, errors, trace, route="policy"
+                "ESC-06_policy_unanswerable", start, call_counter, errors, trace,
+                session=session, user_message=user_message, route="policy",
             )
 
         retries_used = 0
@@ -511,6 +572,7 @@ class SupportWorkflow:
             except Exception:  # noqa: BLE001
                 return await self._escalate_stub(
                     "ESC-08_reviewer_error", start, call_counter, errors, trace,
+                    session=session, user_message=user_message,
                     route=decision.intent, retries_used=retries_used,
                 )
 
@@ -558,10 +620,13 @@ class SupportWorkflow:
                 call_counter,
                 errors,
                 trace,
+                session=session,
+                user_message=user_message,
                 route=decision.intent,
                 retries_used=retries_used,
             )
 
         return await self._escalate_stub(
-            "ESC-07_reviewer_rejected", start, call_counter, errors, trace, route=decision.intent
+            "ESC-07_reviewer_rejected", start, call_counter, errors, trace,
+            session=session, user_message=user_message, route=decision.intent,
         )

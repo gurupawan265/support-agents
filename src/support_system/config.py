@@ -31,6 +31,7 @@ class Settings(BaseModel):
     demo_today: date = date(2018, 9, 1)
 
     escalation_a2a_url: str = "http://127.0.0.1:8001"
+    internal_s2s_token: SecretStr = SecretStr("dev-local-s2s-token")
 
     @field_validator("openrouter_api_key")
     @classmethod
@@ -96,6 +97,7 @@ def load_settings(
         "REFUND_APPROVAL_THRESHOLD_INR": "refund_approval_threshold_inr",
         "DEMO_TODAY": "demo_today",
         "ESCALATION_A2A_URL": "escalation_a2a_url",
+        "INTERNAL_S2S_TOKEN": "internal_s2s_token",
     }
     for env_key, field_name in optional_map.items():
         if env_key in source and source[env_key] != "":

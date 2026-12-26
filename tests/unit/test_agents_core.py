@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from support_system.a2a_escalation.client import EscalationResult
 from support_system.agents.llm import parse_strict_json, sanitize_untrusted
 from support_system.agents.reviewer import ReviewerOutputSchema, parse_review_decision
 from support_system.agents.router import RouterOutputSchema, parse_router_decision
@@ -26,6 +27,19 @@ def _settings() -> Any:
         },
         env_file=None,
     )
+
+
+def _fake_esc_client() -> Any:
+    class _FakeEsc:
+        async def escalate(self, **kwargs: Any) -> EscalationResult:
+            return EscalationResult(
+                ok=True,
+                ticket_id="TKT-MOCK001",
+                summary="mock summary",
+                summary_source="mock",
+                model_calls=0,
+            )
+    return _FakeEsc()
 
 
 def _session() -> CustomerSession:
@@ -81,6 +95,7 @@ def test_thought_parts_logged_in_trace_and_ignored_when_parsing() -> None:
 
     wf = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
@@ -108,6 +123,7 @@ def test_policy_route_approved_by_reviewer() -> None:
 
     wf = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
@@ -135,6 +151,7 @@ def test_policy_unanswerable_escalates_and_bypasses_reviewer() -> None:
 
     wf = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
@@ -143,7 +160,8 @@ def test_policy_unanswerable_escalates_and_bypasses_reviewer() -> None:
     assert res.route == "policy"
     assert res.escalated is True
     assert res.review_approved is None
-    assert "ESC-06_policy_unanswerable" in res.answer
+    assert "TKT-MOCK001" in res.answer
+    assert "ESC-" not in res.answer
     assert calls == ["router_agent", "policy_agent"]
 
 
@@ -169,6 +187,7 @@ def test_reviewer_receives_only_this_turns_tool_results_and_policy_chunks() -> N
 
     wf = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
@@ -200,13 +219,15 @@ def test_reviewer_receives_only_this_turns_tool_results_and_policy_chunks() -> N
 
     wf2 = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner_hallucinated,
         model_factory=lambda *_: "mock-model",
     )
     res_bad = asyncio.run(wf2.handle_message(session=_session(), user_message="Check my orders"))
     assert res_bad.escalated is True
-    assert "ESC-07_reviewer_rejected_twice" in res_bad.answer
+    assert "TKT-MOCK001" in res_bad.answer
+    assert "ESC-" not in res_bad.answer
 
     # Policy reviewer must receive FULL retrieved chunk text with section citation.
     policy_reviewer_prompts: list[str] = []
@@ -248,6 +269,7 @@ def test_order_route_passes_reviewer() -> None:
 
     wf = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
@@ -269,6 +291,7 @@ def test_refund_route_asks_clarification_when_params_missing() -> None:
 
     wf = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
@@ -288,6 +311,7 @@ def test_escalate_route_uses_fixed_template_bypasses_reviewer() -> None:
 
     wf = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
@@ -314,6 +338,7 @@ def test_reviewer_retries_draft_once_then_escalates() -> None:
 
     wf = SupportWorkflow(
         settings=_settings(),
+        escalation_client=_fake_esc_client(),
         retriever=_retriever(),
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
@@ -321,7 +346,8 @@ def test_reviewer_retries_draft_once_then_escalates() -> None:
     res = asyncio.run(wf.handle_message(session=_session(), user_message="What is the 30 day return window?"))
     assert res.escalated is True
     assert res.retries_used == 1
-    assert "ESC-07_reviewer_rejected_twice" in res.answer
+    assert "TKT-MOCK001" in res.answer
+    assert "ESC-" not in res.answer
     assert calls == [
         "router_agent",
         "policy_agent",
