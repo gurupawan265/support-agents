@@ -14,6 +14,7 @@ from support_system.db.loader import (
     audit_categories,
     build_store_db,
     find_demo_customers,
+    main as loader_main,
 )
 from support_system.db.refunds_db import init_refunds_db
 
@@ -221,3 +222,23 @@ def test_tickets_db_schema_constraints_and_idempotency(tmp_path: Path) -> None:
             )
     finally:
         conn.close()
+
+
+def test_loader_main_runs_without_openrouter_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _create_fixture_raw_dir(data_dir)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "processed" / "store.sqlite"))
+    monkeypatch.setenv("DEMO_TODAY", "2018-09-01")
+    monkeypatch.setenv("BRL_TO_INR_RATE", "16.0")
+    monkeypatch.setenv("REFUND_APPROVAL_THRESHOLD_INR", "5000")
+
+    rc = loader_main()
+    assert rc == 0
+    assert (tmp_path / "processed" / "store.sqlite").exists()
+    out = capsys.readouterr().out
+    assert '"customers": 4' in out

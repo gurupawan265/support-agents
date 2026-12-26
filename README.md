@@ -169,6 +169,7 @@ flowchart TB
 - **OpenRouter `:free` quota:** **20 RPM** and **50 RPD** for accounts with `< $10` lifetime credits (**1,000 RPD** once `≥ $10` lifetime credits are purchased). Failed requests count toward the daily cap.
 - **Static demo date & FX rate:** Olist orders span **2016–2018**, so return-window checks use `DEMO_TODAY` (default `2018-09-01`). BRL→INR conversion uses a fixed demo constant (`BRL_TO_INR_RATE=16.0`), not live FX.
 - **Local-only execution (no Cloud Run):** Cloud Run deployment was removed from scope so the project stays free; an optional local `Dockerfile` is planned for Phase 5.
+- **Unfixed transitive dependency advisory:** `pip-audit 2.10.1` flags **`pillow 13.0.0`** with **`CVE-2026-137940`** (no fix version listed as of `2026-12-26`).
 - **Portuguese reviews:** Olist review comments are mostly in Portuguese; product categories use `product_category_name_translation.csv`.
 
 ---
