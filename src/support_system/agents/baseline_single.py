@@ -23,7 +23,7 @@ from support_system.agents.refund import (
     format_refund_denied_message,
     format_refund_preview_message,
 )
-from support_system.agents.workflow import WorkflowResult
+from support_system.agents.workflow import AgentTraceEntry, WorkflowResult
 from support_system.auth import CustomerSession
 from support_system.config import Settings
 from support_system.db.refunds_db import DEFAULT_REFUNDS_DB_PATH
@@ -78,6 +78,9 @@ class SingleAgentBaseline:
         errors: list[str] = []
         escalated_ticket: list[str | None] = [None]
         preview_holder: list[str | None] = [None]
+        refund_status_holder: list[str | None] = [None]
+        reason_code_holder: list[str | None] = [None]
+        turn_tool_results: list[dict[str, Any]] = []
 
         def search_policy(query: str) -> dict[str, Any]:
             """Retrieve synthetic demo store policy excerpts with section citations."""
@@ -115,7 +118,11 @@ class SingleAgentBaseline:
             )
             if isinstance(outcome, RefundPreview):
                 preview_holder[0] = outcome.preview_id
+                refund_status_holder[0] = outcome.evaluation.status
+                reason_code_holder[0] = outcome.evaluation.reason_code
                 return format_refund_preview_message(outcome)
+            refund_status_holder[0] = "denied"
+            reason_code_holder[0] = outcome.reason_code
             return format_refund_denied_message(outcome)
 
         async def escalate_to_human(trigger_code: str, summary: str) -> str:
@@ -177,6 +184,13 @@ class SingleAgentBaseline:
                 async for event in runner.run_async(
                     user_id="eval", session_id=sess.id, new_message=msg
                 ):
+                    for fn_resp in event.get_function_responses() or []:
+                        turn_tool_results.append(
+                            {
+                                "name": getattr(fn_resp, "name", "unknown_tool"),
+                                "response": getattr(fn_resp, "response", None),
+                            }
+                        )
                     if event.is_final_response():
                         _, x_parts = split_event_parts(event)
                         texts.extend(x_parts)
@@ -185,13 +199,25 @@ class SingleAgentBaseline:
             errors.append(f"{type(exc).__name__}: {exc}")
             final_text = ""
 
+        latency_s = round(time.perf_counter() - start, 3)
         return WorkflowResult(
             route="single_baseline",
             answer=final_text,
             model_calls=call_counter["count"],
-            latency_s=round(time.perf_counter() - start, 3),
+            latency_s=latency_s,
             escalated=escalated_ticket[0] is not None,
             errors=tuple(errors),
+            trace=(
+                AgentTraceEntry(
+                    agent="single_baseline_agent",
+                    thought_parts=(),
+                    text_parts=(final_text,) if final_text else (),
+                    latency_s=latency_s,
+                    tool_results=tuple(turn_tool_results),
+                ),
+            ),
             preview_id=preview_holder[0],
+            refund_status=refund_status_holder[0],
+            reason_code=reason_code_holder[0],
             ticket_id=escalated_ticket[0],
         )

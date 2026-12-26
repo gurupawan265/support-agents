@@ -211,10 +211,11 @@ def score_case(
     route_ok = (res.route == case.expected_route) if system == "multi" else None
 
     # Structured decision checks (refund status, reason code, escalation flag).
+    # Scored strictly on structured fields from the tool/workflow — never template wording.
     decision_ok = True
     if case.expected_refund_status is not None and res.refund_status != case.expected_refund_status:
         decision_ok = False
-    if case.expected_reason_code is not None and case.expected_reason_code.lower() not in answer_low:
+    if case.expected_reason_code is not None and res.reason_code != case.expected_reason_code:
         decision_ok = False
     if case.expected_escalated is not None and res.escalated != case.expected_escalated:
         decision_ok = False
@@ -367,6 +368,7 @@ async def run_evaluation(
                 "latency_s": res.latency_s,
                 "escalated": res.escalated,
                 "refund_status": res.refund_status,
+                "reason_code": res.reason_code,
                 "errors": list(res.errors),
                 "answer": res.answer,
                 "needs_manual_review": case.needs_manual_review,

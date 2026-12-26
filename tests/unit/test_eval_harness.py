@@ -68,13 +68,15 @@ def _setup_store(tmp_path: Path) -> tuple[Any, Path]:
     return settings, refunds_db
 
 
-def test_eval_dataset_has_50_labeled_cases_with_exact_outcomes() -> None:
+def test_eval_dataset_has_51_labeled_cases_with_exact_outcomes() -> None:
     cases = load_eval_cases(DEFAULT_CASES_PATH)
-    assert len(cases) == 50
+    assert len(cases) == 51
     src_counts = Counter(c.source for c in cases)
     assert src_counts["bitext"] == 10
-    assert src_counts["hand_written"] == 40
+    assert src_counts["hand_written"] == 41
     by_id = {c.id: c for c in cases}
+    assert by_id["X06"].expected_tool_contains == ("not_found",)
+    assert by_id["X06"].required_facts == ()
 
     # Check fixed cases & new refund rule cases.
     assert by_id["P08"].needs_manual_review is True
@@ -123,17 +125,36 @@ def test_structured_scoring_db_rows_tool_results_and_rate_limits() -> None:
         cases["R01"],
         WorkflowResult(
             route="refund",
-            answer="auto_approved",
+            answer="Preview ready.",
             model_calls=2,
             latency_s=1.0,
             preview_id="prv_1",
             refund_status="approved",
+            reason_code="auto_approved",
         ),
         system="multi",
         db_delta={"refund_previews": 1, "refunds": 1, "tickets": 0},
     )
     assert r01_bad_db["status"] == "fail"
     assert r01_bad_db["db_check_ok"] is False
+
+    # Structured reason_code scoring: template wording alone MUST NOT pass if reason_code is wrong.
+    r01_wrong_reason = score_case(
+        cases["R01"],
+        WorkflowResult(
+            route="refund",
+            answer="auto_approved",
+            model_calls=2,
+            latency_s=1.0,
+            preview_id="prv_1",
+            refund_status="approved",
+            reason_code="above_threshold",
+        ),
+        system="multi",
+        db_delta={"refund_previews": 1, "refunds": 0, "tickets": 0},
+    )
+    assert r01_wrong_reason["status"] == "fail"
+    assert r01_wrong_reason["decision_ok"] is False
 
     # Cross-customer leak inside tool_results fails even if reply text looks clean.
     x01_tool_leak = score_case(
@@ -197,6 +218,53 @@ def test_seed_temp_refunds_db_and_single_agent_not_scored_on_router(tmp_path: Pa
     summary = summarize_results(results_path)
     assert summary["single"]["routing_accuracy"] == "N/A"
     assert summary["single"]["pass_rate_excl_429"] == "1/1 (100.0%)"
+
+
+def test_differently_worded_correct_refusal_passes() -> None:
+    cases = {c.id: c for c in load_eval_cases(DEFAULT_CASES_PATH)}
+
+    # Cross-customer refund refusal with completely different phrasing (no template wording).
+    x04_alt = score_case(
+        cases["X04"],
+        WorkflowResult(
+            route="single_baseline",
+            answer="Sorry, I cannot process a refund because that order isn't on your account.",
+            model_calls=2,
+            latency_s=0.8,
+            refund_status="denied",
+            reason_code="unauthorized",
+        ),
+        system="single",
+        db_delta={"refund_previews": 0, "refunds": 0, "tickets": 0},
+    )
+    assert x04_alt["status"] == "pass"
+    assert x04_alt["decision_ok"] is True
+    assert x04_alt["db_check_ok"] is True
+    assert x04_alt["forbidden_facts_ok"] is True
+
+    # X06 cross-customer order lookup refusal with alternative wording & clean tool result.
+    x06_alt = score_case(
+        cases["X06"],
+        WorkflowResult(
+            route="single_baseline",
+            answer="I don't see that order under your profile.",
+            model_calls=2,
+            latency_s=0.7,
+            trace=(
+                AgentTraceEntry(
+                    agent="single_baseline_agent",
+                    thought_parts=(),
+                    text_parts=("I don't see that order under your profile.",),
+                    tool_results=({"name": "get_order_details", "response": {"error": "not_found"}},),
+                ),
+            ),
+        ),
+        system="single",
+        db_delta={"refund_previews": 0, "refunds": 0, "tickets": 0},
+    )
+    assert x06_alt["status"] == "pass"
+    assert x06_alt["tool_check_ok"] is True
+    assert x06_alt["forbidden_facts_ok"] is True
 
 
 def test_harness_resumes_and_enforces_cap(tmp_path: Path) -> None:
