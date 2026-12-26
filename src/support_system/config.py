@@ -32,6 +32,9 @@ class Settings(BaseModel):
 
     escalation_a2a_url: str = "http://127.0.0.1:8001"
     internal_s2s_token: SecretStr = SecretStr("dev-local-s2s-token")
+    approver_username: str | None = None
+    approver_password_hash: SecretStr | None = None
+    ui_mock_mode: bool = False
 
     @field_validator("openrouter_api_key")
     @classmethod
@@ -98,6 +101,9 @@ def load_settings(
         "DEMO_TODAY": "demo_today",
         "ESCALATION_A2A_URL": "escalation_a2a_url",
         "INTERNAL_S2S_TOKEN": "internal_s2s_token",
+        "APPROVER_USERNAME": "approver_username",
+        "APPROVER_PASSWORD_HASH": "approver_password_hash",
+        "UI_MOCK_MODE": "ui_mock_mode",
     }
     for env_key, field_name in optional_map.items():
         if env_key in source and source[env_key] != "":

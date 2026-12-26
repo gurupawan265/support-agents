@@ -439,6 +439,7 @@ stateDiagram-v2
 | **ADR-09** | **Pinned primary `:free` model**; `openrouter/openrouter/free` as fallback only | Using `openrouter/free` meta-router as primary | Meta-router can switch underlying models silently between requests, harming reproducibility and evaluation comparisons. |
 | **ADR-10** | **Atomic `BEGIN IMMEDIATE` refund writes** after explicit customer confirmation | Non-transactional check-then-insert or auto-writing without confirmation | Prevents race conditions past the duplicate/INR 5,000 checks and prevents accidental writes from ambiguous LLM extraction. |
 | **ADR-11** | **Fixed deterministic templates for refund preview & outcome** (no explainer or reviewer LLM call) | LLM `refund_preview_agent` / `refund_explainer_agent` + `reviewer_agent` | Eliminates hallucinated BRL/INR amounts/FX/dates, avoids unnecessary latency & OpenRouter `:free` quota burn (preview 4→2 calls, confirm 2→0 calls), and guarantees exact agreement with plain-Python rule decisions. |
+| **ADR-12** | **Single FastAPI server + Jinja2 (`autoescape=True`) for `/customer` and `/approver`**, direct picker→preview (0 LLM calls), and `UI_MOCK_MODE=1` | Two separate UI processes or a JS/Streamlit frontend | Keeps separate HttpOnly session cookies, CSRF tokens, and PBKDF2 approver auth with zero extra frontend dependencies, built-in XSS escaping, simpler Cloud Run deployment, and offline zero-quota UI testing. |
 
 ---
 
