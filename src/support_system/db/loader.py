@@ -14,7 +14,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from support_system.config import load_settings
+from dotenv import dotenv_values
 
 EXCLUDED_CATEGORIES = (
     "health_beauty",
@@ -333,18 +333,28 @@ def find_demo_customers(
         conn.close()
 
 
+def _load_loader_config() -> tuple[Path, date, float, float]:
+    """Read only DB/demo settings so `db.loader` never requires `OPENROUTER_API_KEY`."""
+    file_vals = {k: v for k, v in dotenv_values(".env").items() if v is not None}
+    merged = {**file_vals, **os.environ}
+    db_path = Path(merged.get("DATABASE_PATH") or "data/processed/store.sqlite")
+    demo_today = date.fromisoformat(merged.get("DEMO_TODAY") or "2018-09-01")
+    brl_to_inr_rate = float(merged.get("BRL_TO_INR_RATE") or "16.0")
+    threshold_inr = float(merged.get("REFUND_APPROVAL_THRESHOLD_INR") or "5000")
+    return db_path, demo_today, brl_to_inr_rate, threshold_inr
+
+
 def main() -> int:
-    settings = load_settings()
+    db_path, demo_today, brl_to_inr_rate, threshold_inr = _load_loader_config()
     raw_dir = Path("data/raw")
-    db_path = settings.database_path
 
     counts = build_store_db(raw_dir, db_path)
     cat_audit = audit_categories(db_path)
     demo = find_demo_customers(
         db_path,
-        demo_today=settings.demo_today,
-        brl_to_inr_rate=settings.brl_to_inr_rate,
-        approval_threshold_inr=settings.refund_approval_threshold_inr,
+        demo_today=demo_today,
+        brl_to_inr_rate=brl_to_inr_rate,
+        approval_threshold_inr=threshold_inr,
     )
     print(json.dumps({"row_counts": counts, "category_audit": cat_audit, "demo_customers": demo}, indent=2))
     return 0
