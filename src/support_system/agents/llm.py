@@ -70,15 +70,20 @@ def make_litellm_model(
     use_fallback: bool = False,
     response_schema: type[BaseModel] | None = None,
     disable_reasoning_output: bool = True,
+    num_retries: int = 0,
 ) -> LiteLlm:
-    """Build a `LiteLlm` wrapper with OpenRouter structured outputs / reasoning settings."""
+    """Build a `LiteLlm` wrapper with OpenRouter structured outputs / reasoning settings.
+
+    `num_retries=0` disables hidden LiteLLM internal HTTP retries so every single
+    HTTP attempt is explicitly visible and counted by our request cap / budget tracker.
+    """
     os.environ["OPENROUTER_API_KEY"] = settings.openrouter_api_key.get_secret_value()
     model_name = (
         settings.openrouter_fallback_model
         if (use_fallback and settings.openrouter_fallback_model)
         else settings.openrouter_model
     )
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {"num_retries": num_retries}
     if disable_reasoning_output:
         kwargs["extra_body"] = {
             "reasoning": {"effort": "low"},
