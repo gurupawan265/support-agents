@@ -3,7 +3,7 @@
 - **Project:** Multi-Agent Customer Support System (Fictional E-Commerce Store)
 - **Branch:** `docs/design` (branched from `docs/requirements`)
 - **Inputs:** [docs/01-feasibility.md](01-feasibility.md), [docs/02-requirements.md](02-requirements.md) (Approved)
-- **Target Stack:** Python 3.12, Google ADK 2.x, LiteLLM (`>=1.84`), OpenRouter (`:free`), MCP, A2A, SQLite, Docker, Cloud Run
+- **Target Stack:** Python 3.12, Google ADK 2.x, LiteLLM (`>=1.84`), OpenRouter (`:free`), MCP, A2A, SQLite (optional local Docker in Phase 5; Cloud Run removed to stay free)
 - **Date:** 2026-12-25
 - **Status:** Draft — Pending Phase 2 Review & OpenRouter Spike Results
 
@@ -420,7 +420,7 @@ stateDiagram-v2
 | 10 | ADK 2.x Workflow graph + Router, Policy, Order, Refund, Reviewer agents + prompt-injection framing | `FR-03`, `FR-14`, `FR-19` |
 | 11 | Customer chat UI & Approver login/approval screen | `FR-17`, `FR-18` |
 | 12 | Single-agent baseline + evaluation harness | `FR-16` |
-| 13 | Dockerfile (`python:3.12-slim`) with pre-downloaded `fastembed` (`BAAI/bge-small-en-v1.5`) embedding model baked into the image (no runtime download at startup) & Cloud Run deployment | `NFR-08` |
+| 13 | Optional local Dockerfile (`python:3.12-slim`) with pre-downloaded `fastembed` (`BAAI/bge-small-en-v1.5`) embedding model baked into the image (no runtime download at startup). *Scope change (2026-12-26):* Cloud Run deployment removed so the project stays free. | `NFR-08` |
 
 ---
 

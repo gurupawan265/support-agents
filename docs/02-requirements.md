@@ -2,7 +2,7 @@
 
 - **Project:** Multi-Agent Customer Support System (Fictional E-Commerce Store)
 - **Branch:** `docs/requirements`
-- **Target Stack:** Python 3.12, Google ADK 2.x, LiteLLM, OpenRouter (`:free` models), MCP, A2A, Docker, Cloud Run
+- **Target Stack:** Python 3.12, Google ADK 2.x, LiteLLM, OpenRouter (`:free` models), MCP, A2A, local execution (optional Docker in Phase 5; Cloud Run removed to stay free)
 - **Date:** 2026-12-25
 - **Status:** Approved — Phase 1 Complete (no application code)
 
@@ -15,7 +15,7 @@
 | **Customer** | Primary (Human) | Interacts with the support system via the **customer chat UI** after simulated login (`customer_unique_id` bound to session, mapped to its per-order `customer_id` values) to ask policy questions, check orders, request refunds, or escalate issues. |
 | **Human Support Approver** | Secondary (Human) | Signs in via the **approver login & approval screen** to review paused refund requests (cumulative order total `> INR 5,000` or damage-claim freight requests), approve or reject them, and record a rejection reason. |
 | **Escalation Service (A2A)** | External System | Standalone agent service exposed over the **A2A** (Agent2Agent) protocol that handles escalated complaints, disputes, and appeals, and writes synthetic tickets. |
-| **Operator / Developer** | Supporting (Human) | Configures `.env` (`OPENROUTER_API_KEY`, `BRL_TO_INR_RATE`, `DEMO_TODAY`), loads datasets into SQLite, runs evaluations, and deploys Docker/Cloud Run. |
+| **Operator / Developer** | Supporting (Human) | Configures `.env` (`OPENROUTER_API_KEY`, `BRL_TO_INR_RATE`, `DEMO_TODAY`), loads datasets into SQLite, runs evaluations, and runs the services locally (optional Docker in Phase 5; Cloud Run removed to stay free). |
 
 *Internal system agents (not external actors):* **Router**, **Policy (RAG)**, **Order (MCP client)**, **Refund Workflow**, and **Reviewer**.
 
@@ -116,7 +116,7 @@
 | **NFR-05** | Resilience | Handle OpenRouter HTTP `429` / `5xx` errors gracefully with bounded retry/backoff, optional `OPENROUTER_FALLBACK_MODEL`, and clear user-facing fallback or escalation. |
 | **NFR-06** | Rate-Limit Hygiene | Stay within OpenRouter `:free` limits (**20 RPM**; **50 RPD** without \$10 lifetime credit, **1,000 RPD** with credit). Unit tests must mock LLM calls. |
 | **NFR-07** | Observability | Log structured events (session ID, routed agent, MCP tool name, Python rule outcome, model name, latency, call count) without logging secrets. |
-| **NFR-08** | Portability | Run locally via Python 3.12 venv and deploy cleanly via **Docker** to **Google Cloud Run** (scale-to-zero; document ephemeral SQLite state). |
+| **NFR-08** | Portability | Run locally via Python 3.12 venv (and optionally local **Docker** in Phase 5). *Scope change (2026-12-26):* Cloud Run deployment removed so the project stays free. |
 | **NFR-09** | Maintainability | Type-hinted Python, modular layout separating agents, plain Python rules, MCP server, A2A server, and tests; follow `AGENTS.md` branch/commit rules. |
 | **NFR-10** | Legal / Licensing | Maintain attribution to Bitext (`CDLA-Sharing-1.0`) and Olist (`CC BY-NC-SA 4.0`, non-commercial only). Label synthetic policies and records clearly. |
 
@@ -236,4 +236,4 @@ Evaluated in **Phase 4 (Testing)** on a curated Bitext + Olist benchmark compari
 | **NFR-01** | No secrets / raw data in Git | `T-CHK-01` | Repo hygiene check | Phase 0–6 |
 | **NFR-02** | Python 3.12 + `litellm>=1.84` pinned | `T-CHK-02` | Env / Docker build | Phase 3, 5 |
 | **NFR-05** | HTTP 429/5xx retry & fallback handling | `T-UNIT-11` | Unit (mocked errors) | Phase 4 |
-| **NFR-08** | Docker build & Cloud Run smoke test | `T-DEP-01` | Smoke test | Phase 5 |
+| **NFR-08** | Local run / optional Docker smoke test (Cloud Run removed) | `T-DEP-01` | Smoke test | Phase 5 |
