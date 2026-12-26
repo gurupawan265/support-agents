@@ -114,13 +114,65 @@ def _eval(retriever, name: str, questions: list[tuple[str, str | None]]) -> dict
     }
 
 
+TWO_TOPIC_QUESTIONS: list[tuple[str, tuple[str, str]]] = [
+    (
+        "What is the return window for delivered orders, and which categories are excluded?",
+        ("01-returns.md § 1. Return Window", "01-returns.md § 3. Excluded Categories"),
+    ),
+    (
+        "Are partial refunds allowed, and what is the cumulative INR 5,000 threshold?",
+        (
+            "02-refunds.md § 1. Partial Refunds and Shipping Fees",
+            "02-refunds.md § 3. Auto-Approval and Cumulative INR 5,000 Threshold",
+        ),
+    ),
+    (
+        "What happens if a damaged item requests freight, and what can an approver choose?",
+        (
+            "03-damaged-items.md § 2. Freight Charges on Damage Claims",
+            "03-damaged-items.md § 3. Possible Approver Outcomes",
+        ),
+    ),
+    (
+        "When is human approval required, and how do I appeal if rejected?",
+        (
+            "04-human-review-and-appeals.md § 1. When Human Approval Is Required",
+            "04-human-review-and-appeals.md § 3. Rejections and Appeals",
+        ),
+    ),
+]
+
+
+def _eval_two_topic(retriever) -> dict:
+    both_hits = 0
+    details = []
+    for q, required in TWO_TOPIC_QUESTIONS:
+        res = retriever.retrieve(q)
+        got = {c.chunk.citation for c in res.chunks}
+        ok = res.found and all(r in got for r in required)
+        both_hits += int(ok)
+        details.append(
+            {
+                "question": q,
+                "required": list(required),
+                "missing": [r for r in required if r not in got],
+                "ok": ok,
+            }
+        )
+    return {
+        "both_citations_hit_rate": f"{both_hits}/{len(TWO_TOPIC_QUESTIONS)} ({round(100*both_hits/len(TWO_TOPIC_QUESTIONS), 1)}%)",
+        "details": details,
+    }
+
+
 def main() -> int:
     chunks = load_policy_chunks(Path("policies"))
-    kw = KeywordRetriever(chunks, min_score=0.22, top_k=3)
-    emb = EmbeddingRetriever(chunks, min_score=0.62, top_k=3)
+    kw = KeywordRetriever(chunks, min_score=0.22, top_k=5)
+    emb = EmbeddingRetriever(chunks, min_score=0.62, top_k=5)
 
     report = {
         "num_chunks": len(chunks),
+        "top_k": 5,
         "original_24": {
             "keyword": _eval(kw, "keyword", EVAL_QUESTIONS),
             "embedding": _eval(emb, "fastembed:BAAI/bge-small-en-v1.5", EVAL_QUESTIONS),
@@ -128,6 +180,10 @@ def main() -> int:
         "heldout_12": {
             "keyword": _eval(kw, "keyword", HELDOUT_QUESTIONS),
             "embedding": _eval(emb, "fastembed:BAAI/bge-small-en-v1.5", HELDOUT_QUESTIONS),
+        },
+        "two_topic_4": {
+            "keyword": _eval_two_topic(kw),
+            "embedding": _eval_two_topic(emb),
         },
     }
     print(json.dumps(report, indent=2))

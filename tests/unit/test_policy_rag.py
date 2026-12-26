@@ -68,3 +68,16 @@ def test_embedding_retriever_hits_paraphrase_and_rejects_unanswerable() -> None:
     unanswerable = retriever.retrieve("Do you offer a 2-year electronics warranty?")
     assert not unanswerable.found
     assert unanswerable.chunks == ()
+
+
+def test_embedding_retriever_top5_covers_two_topic_return_and_exclusions() -> None:
+    chunks = load_policy_chunks(POLICIES_DIR)
+    retriever = EmbeddingRetriever(chunks, min_score=0.62, top_k=5)
+
+    res = retriever.retrieve(
+        "What is the return window for delivered orders, and which categories are excluded?"
+    )
+    assert res.found
+    citations = {c.chunk.citation for c in res.chunks}
+    assert "01-returns.md § 1. Return Window" in citations
+    assert "01-returns.md § 3. Excluded Categories" in citations
