@@ -421,7 +421,7 @@ stateDiagram-v2
 | 10 | ADK 2.x Workflow graph + Router, Policy, Order, Refund, Reviewer agents + prompt-injection framing | `FR-03`, `FR-14`, `FR-19` |
 | 11 | Customer chat UI & Approver login/approval screen | `FR-17`, `FR-18` |
 | 12 | Single-agent baseline + evaluation harness | `FR-16` |
-| 13 | Dockerfile (`python:3.12-slim`) & Cloud Run deployment | `NFR-08` |
+| 13 | Dockerfile (`python:3.12-slim`) with pre-downloaded `fastembed` (`BAAI/bge-small-en-v1.5`) embedding model baked into the image (no runtime download at startup) & Cloud Run deployment | `NFR-08` |
 
 ---
 

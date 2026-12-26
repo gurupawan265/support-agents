@@ -9,6 +9,7 @@ description = "Multi-agent e-commerce customer support system (Google ADK 2.x + 
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "fastembed==0.10.0",
     "google-adk==2.17.1",
     "litellm==1.106.2",
     "mcp==2.4.1",
