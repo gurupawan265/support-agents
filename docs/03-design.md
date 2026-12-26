@@ -480,6 +480,17 @@ stateDiagram-v2
 | 4 | **PASS** | `4.44 s` | `nvidia/nemotron-3.5-super-vl:free` | — |
 | 5 | **PASS** | `4.81 s` | `nvidia/nemotron-3.5-super-vl:free` | — |
 
+### Known Issue — Free-Tier Latency (Target Unchanged: `p50 ≤ 8 s, p95 ≤ 20 s`)
+Real per-call timings observed in Phase 3 Task 6a on `openrouter/nvidia/nemotron-3.5-super-vl:free` (`2026-12-26`):
+- **Order query (`4` calls, `28.15 s` total, passed first try):**
+  - `router_agent`: **`10.070 s`** (1 call)
+  - `order_agent` (stdio MCP spawn + tool call + answer): **`9.624 s`** (2 calls)
+  - `reviewer_agent`: **`8.454 s`** (1 call)
+- **Policy query (`2` calls, `15.76 s` total, abstained on missing chunk before `top_k=5`):**
+  - `router_agent`: **`2.363 s`** (1 call)
+  - `policy_agent`: **`11.952 s`** (1 call; `~1.4 s` local embedding lookup)
+- *Note:* The original Requirements target (**`p50 ≤ 8 s, p95 ≤ 20 s`**) is intentionally **kept unchanged** as the benchmark goal. Actual latency currently exceeds it due to OpenRouter `:free` queue variance and sequential multi-agent hops; we will measure and optimize (e.g., faster `:free` model comparison, persistent MCP session, caching) in Phase 4 Testing.
+
 ### Decision
 - **Pinned primary:** `openrouter/nvidia/nemotron-3.5-super-vl:free` (in `.env.example` and `§4`).
 - **Fallback only:** `openrouter/openrouter/free` (used strictly on primary failure / HTTP `429` / `5xx`).
