@@ -105,6 +105,7 @@ class WorkflowResult:
     trace: tuple[AgentTraceEntry, ...] = field(default_factory=tuple)
     preview_id: str | None = None
     refund_status: str | None = None
+    reason_code: str | None = None
     ticket_id: str | None = None
 
 
@@ -350,6 +351,7 @@ class SupportWorkflow:
                 model_calls=0,
                 latency_s=round(time.perf_counter() - start, 3),
                 refund_status=record.status,
+                reason_code=record.reason_code,
             )
         except (PreviewError, RefundError) as exc:
             return WorkflowResult(
@@ -357,6 +359,7 @@ class SupportWorkflow:
                 answer=format_refund_confirm_error(exc.reason_code, str(exc)),
                 model_calls=0,
                 latency_s=round(time.perf_counter() - start, 3),
+                reason_code=exc.reason_code,
                 errors=(f"{type(exc).__name__}:{exc.reason_code}",),
             )
 
@@ -434,6 +437,7 @@ class SupportWorkflow:
                     model_calls=call_counter["count"],
                     latency_s=round(time.perf_counter() - start, 2),
                     refund_status="denied",
+                    reason_code="unauthorized",
                     errors=tuple(errors),
                     trace=tuple(trace),
                 )
@@ -468,6 +472,7 @@ class SupportWorkflow:
                     latency_s=round(time.perf_counter() - start, 2),
                     preview_id=outcome.preview_id,
                     refund_status=outcome.evaluation.status,
+                    reason_code=outcome.evaluation.reason_code,
                     errors=tuple(errors),
                     trace=tuple(trace),
                 )
@@ -477,6 +482,7 @@ class SupportWorkflow:
                 model_calls=call_counter["count"],
                 latency_s=round(time.perf_counter() - start, 2),
                 refund_status="denied",
+                reason_code=outcome.reason_code,
                 errors=tuple(errors),
                 trace=tuple(trace),
             )
