@@ -259,9 +259,13 @@ def test_order_route_passes_reviewer() -> None:
     assert calls == ["router_agent", "order_agent", "reviewer_agent"]
 
 
-def test_refund_route_returns_stub() -> None:
+def test_refund_route_asks_clarification_when_params_missing() -> None:
     def fake_runner(agent: Any, prompt: str) -> str:
-        return '{"intent": "refund", "confidence": 0.92, "reason": "refund request"}'
+        if agent.name == "router_agent":
+            return '{"intent": "refund", "confidence": 0.92, "reason": "refund request"}'
+        if agent.name == "refund_param_agent":
+            return '{"order_id": null, "order_item_id": null, "is_damaged": false, "claim_freight": false, "reason": ""}'
+        raise AssertionError(f"Unexpected agent: {agent.name}")
 
     wf = SupportWorkflow(
         settings=_settings(),
@@ -269,10 +273,10 @@ def test_refund_route_returns_stub() -> None:
         agent_runner=fake_runner,
         model_factory=lambda *_: "mock-model",
     )
-    res = asyncio.run(wf.handle_message(session=_session(), user_message="Refund item 1 on order ord_1"))
+    res = asyncio.run(wf.handle_message(session=_session(), user_message="I want a refund"))
     assert res.route == "refund"
-    assert res.answer == REFUND_STUB_MESSAGE
-    assert res.model_calls == 1
+    assert "order ID" in res.answer
+    assert res.model_calls == 2
 
 
 def test_escalate_route_uses_fixed_template_bypasses_reviewer() -> None:

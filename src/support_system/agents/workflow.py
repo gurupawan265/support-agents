@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,17 @@ from support_system.agents.llm import (
 )
 from support_system.agents.order import build_order_agent, build_order_mcp_toolset
 from support_system.agents.policy import UNANSWERABLE_MARKER, build_policy_agent
+from support_system.agents.refund import (
+    RefundParamsSchema,
+    build_refund_param_agent,
+    format_clarification_missing_item,
+    format_clarification_missing_order,
+    format_refund_confirm_error,
+    format_refund_confirmed_message,
+    format_refund_denied_message,
+    format_refund_preview_message,
+    parse_refund_params,
+)
 from support_system.agents.reviewer import (
     ReviewerOutputSchema,
     build_reviewer_agent,
@@ -38,7 +50,16 @@ from support_system.agents.router import (
 )
 from support_system.auth import CustomerSession
 from support_system.config import Settings
+from support_system.db.refunds_db import DEFAULT_REFUNDS_DB_PATH
 from support_system.rag.policy_retriever import EmbeddingRetriever, load_policy_chunks
+from support_system.rules.refund_rules import (
+    PreviewError,
+    RefundError,
+    RefundEvaluation,
+    RefundPreview,
+    confirm_refund_preview,
+    create_refund_preview,
+)
 
 MAX_DRAFT_RETRIES = 1
 
@@ -77,6 +98,8 @@ class WorkflowResult:
     retries_used: int = 0
     errors: tuple[str, ...] = field(default_factory=tuple)
     trace: tuple[AgentTraceEntry, ...] = field(default_factory=tuple)
+    preview_id: str | None = None
+    refund_status: str | None = None
 
 
 class SupportWorkflow:
@@ -86,12 +109,14 @@ class SupportWorkflow:
         self,
         *,
         settings: Settings,
+        refunds_db_path: Path = DEFAULT_REFUNDS_DB_PATH,
         retriever: Any | None = None,
         policies_dir: Path = Path("policies"),
         agent_runner: Callable[[Any, str], Any] | None = None,
         model_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.settings = settings
+        self.refunds_db_path = refunds_db_path
         self.policies_dir = policies_dir
         self._retriever = retriever
         self._agent_runner = agent_runner
@@ -229,6 +254,57 @@ class SupportWorkflow:
             trace=tuple(trace),
         )
 
+    def _owned_order_item_ids(self, session: CustomerSession, order_id: str) -> list[int] | None:
+        """Return item IDs if `order_id` belongs to `session`, else `None`."""
+        placeholders = ", ".join("?" for _ in session.customer_ids)
+        conn = sqlite3.connect(f"file:{self.settings.database_path.as_posix()}?mode=ro", uri=True)
+        try:
+            owned = conn.execute(
+                f"SELECT 1 FROM orders WHERE order_id = ? AND customer_id IN ({placeholders})",
+                (order_id, *session.customer_ids),
+            ).fetchone()
+            if owned is None:
+                return None
+            rows = conn.execute(
+                "SELECT order_item_id FROM order_items WHERE order_id = ? ORDER BY order_item_id",
+                (order_id,),
+            ).fetchall()
+            return [int(r[0]) for r in rows]
+        finally:
+            conn.close()
+
+    def confirm_refund(
+        self,
+        *,
+        session: CustomerSession,
+        preview_id: str,
+    ) -> WorkflowResult:
+        """Direct Confirm handler: skips router/LLM entirely, runs atomic write (0 model calls)."""
+        start = time.perf_counter()
+        try:
+            record = confirm_refund_preview(
+                store_db_path=self.settings.database_path,
+                refunds_db_path=self.refunds_db_path,
+                preview_id=preview_id,
+                customer_unique_id=session.customer_unique_id,
+                approval_threshold_inr=self.settings.refund_approval_threshold_inr,
+            )
+            return WorkflowResult(
+                route="refund_confirm",
+                answer=format_refund_confirmed_message(record),
+                model_calls=0,
+                latency_s=round(time.perf_counter() - start, 3),
+                refund_status=record.status,
+            )
+        except (PreviewError, RefundError) as exc:
+            return WorkflowResult(
+                route="refund_confirm",
+                answer=format_refund_confirm_error(exc.reason_code, str(exc)),
+                model_calls=0,
+                latency_s=round(time.perf_counter() - start, 3),
+                errors=(f"{type(exc).__name__}:{exc.reason_code}",),
+            )
+
     async def handle_message(
         self,
         *,
@@ -258,11 +334,92 @@ class SupportWorkflow:
         decision: RouteDecision = parse_router_decision(router_raw)
 
         if decision.intent == "refund":
+            try:
+                params_raw, _ = await self._invoke(
+                    lambda m, cb: build_refund_param_agent(m, before_model_callback=cb),
+                    f"Customer message:\n{safe_user}",
+                    call_counter,
+                    errors,
+                    trace,
+                    response_schema=RefundParamsSchema,
+                )
+            except Exception:  # noqa: BLE001
+                return await self._escalate_stub(
+                    "ESC-08_refund_extract_error", start, call_counter, errors, trace, route="refund"
+                )
+
+            params = parse_refund_params(params_raw)
+            if not params.order_id:
+                return WorkflowResult(
+                    route="refund",
+                    answer=format_clarification_missing_order(),
+                    model_calls=call_counter["count"],
+                    latency_s=round(time.perf_counter() - start, 2),
+                    errors=tuple(errors),
+                    trace=tuple(trace),
+                )
+
+            owned_items = self._owned_order_item_ids(session, params.order_id)
+            if owned_items is None:
+                return WorkflowResult(
+                    route="refund",
+                    answer=format_refund_denied_message(
+                        RefundEvaluation(
+                            allowed=False,
+                            status="denied",
+                            reason_code="unauthorized",
+                            message="Order not found for the logged-in customer.",
+                            order_id=params.order_id,
+                            order_item_id=params.order_item_id or 0,
+                            customer_unique_id=session.customer_unique_id,
+                        )
+                    ),
+                    model_calls=call_counter["count"],
+                    latency_s=round(time.perf_counter() - start, 2),
+                    refund_status="denied",
+                    errors=tuple(errors),
+                    trace=tuple(trace),
+                )
+
+            if params.order_item_id is None:
+                return WorkflowResult(
+                    route="refund",
+                    answer=format_clarification_missing_item(params.order_id, owned_items),
+                    model_calls=call_counter["count"],
+                    latency_s=round(time.perf_counter() - start, 2),
+                    errors=tuple(errors),
+                    trace=tuple(trace),
+                )
+
+            outcome = create_refund_preview(
+                store_db_path=self.settings.database_path,
+                refunds_db_path=self.refunds_db_path,
+                customer_unique_id=session.customer_unique_id,
+                order_id=params.order_id,
+                order_item_id=params.order_item_id,
+                demo_today=self.settings.demo_today,
+                brl_to_inr_rate=self.settings.brl_to_inr_rate,
+                approval_threshold_inr=self.settings.refund_approval_threshold_inr,
+                is_damaged=params.is_damaged,
+                claim_freight=params.claim_freight,
+            )
+            if isinstance(outcome, RefundPreview):
+                return WorkflowResult(
+                    route="refund",
+                    answer=format_refund_preview_message(outcome),
+                    model_calls=call_counter["count"],
+                    latency_s=round(time.perf_counter() - start, 2),
+                    preview_id=outcome.preview_id,
+                    refund_status=outcome.evaluation.status,
+                    errors=tuple(errors),
+                    trace=tuple(trace),
+                )
             return WorkflowResult(
                 route="refund",
-                answer=REFUND_STUB_MESSAGE,
+                answer=format_refund_denied_message(outcome),
                 model_calls=call_counter["count"],
                 latency_s=round(time.perf_counter() - start, 2),
+                refund_status="denied",
                 errors=tuple(errors),
                 trace=tuple(trace),
             )

@@ -72,18 +72,17 @@ flowchart TD
     Dispatch -->|refund| ExtractRefund["refund_param_agent\n[LLM]\nextract order_id, order_item_id, is_damaged, claim_freight"]
     ExtractRefund --> EligRules["evaluate_refund_rules\n[PLAIN CODE]\n30d DEMO_TODAY, status, category, dup/rejected,\ncumulative INR 5000 (incl. req freight), freight gate"]
     EligRules --> SavePreview["save_refund_preview\n[PLAIN CODE]\nstore preview_id + expires_at + consumed=0"]
-    SavePreview --> PreviewReply["refund_preview_agent\n[LLM]\nshow exact amounts & Confirm button"]
+    SavePreview --> PreviewReply["fixed_refund_preview_template\n[PLAIN CODE — bypasses reviewer]\nshow exact amounts & Confirm button"]
 
-    ConfirmBtn(("Confirm Button\n[preview_id]")) -->|"bypasses router\n& LLM extraction"| PersistRefund["atomic_persist_refund\n[PLAIN CODE: BEGIN IMMEDIATE]\nverify preview unused & unexpired,\nre-check dup/rejected + cumulative (incl. freight),\ndamage-freight -> pending_approval, INSERT"]
-    PersistRefund --> RefundReply["refund_explainer_agent\n[LLM]\nexplain final outcome"]
+    ConfirmBtn(("Confirm Button\n[preview_id]")) -->|"bypasses router\n& LLM extraction"| PersistRefund["atomic_persist_refund\n[PLAIN CODE: BEGIN IMMEDIATE]\nverify preview unused & unexpired,\nre-check dup/rejected + cumulative (incl. freight),\ndamage-freight/missing-cat -> pending_approval, INSERT"]
+    PersistRefund --> RefundReply["fixed_refund_outcome_template\n[PLAIN CODE — bypasses reviewer]\nexplain final outcome"] --> END(("OUTPUT"))
 
     Dispatch -->|escalate / appeal / low_conf| EscalateA2A["escalation_client\n[A2A: RemoteA2aAgent + S2S Auth]\nwrites to tickets.sqlite"]
-    EscalateA2A --> FixedEscTemplate["fixed_escalation_template\n[PLAIN CODE]\nbypasses reviewer"] --> END(("OUTPUT"))
+    EscalateA2A --> FixedEscTemplate["fixed_escalation_template\n[PLAIN CODE]\nbypasses reviewer"] --> END
 
     PolicyAgent --> Reviewer["reviewer_agent\n[LLM]\ncheck grounding, injection safety,\nrule agreement"]
     OrderAgent --> Reviewer
-    PreviewReply --> Reviewer
-    RefundReply --> Reviewer
+    PreviewReply --> END
 
     Reviewer --> RevGate["review_gate\n[PLAIN CODE]\npass or retry drafting only (max 1)\nNEVER retries refund writes"]
     RevGate -->|retry_draft| DraftNode["drafting_step_only\n[LLM]\nre-draft from locked tool/rule output"]
@@ -97,8 +96,8 @@ flowchart TD
 - **LLM (`LlmAgent` via `LiteLlm`):** `router_agent`, `policy_agent`, `order_agent`, `refund_param_agent`, `refund_preview_agent`, `refund_explainer_agent`, `reviewer_agent`, `escalation_agent` (remote A2A).
 - **Model-call budget (`≤ 5 avg / turn`, `FR-16`):**
   - Policy / Order turn: `router` (1) + specialist (1–2 with tool call) + `reviewer` (1) = **3–4 calls**.
-  - Refund preview turn: `router` (1) + `refund_param` (1) + `refund_preview` (1) + `reviewer` (1) = **4 calls**.
-  - Refund confirm button click: **0** router/extraction calls + `refund_explainer` (1) + `reviewer` (1) = **2 calls**.
+  - Refund preview turn: `router` (1) + `refund_param` (1) + fixed preview template (**0** explainer/reviewer calls) = **2 calls**.
+  - Refund confirm button click: **0** LLM calls (direct atomic write + fixed outcome template).
   - Escalation turn: `router` (1) + A2A escalation (1) + fixed template (**0** reviewer calls) = **2 calls**.
   - **Reviewer retry cap:** max **1** drafting retry (adds at most +2 calls on rare failure: draft + re-review). Reviewer **never** re-runs `atomic_persist_refund` or any write side effect.
 
@@ -439,6 +438,7 @@ stateDiagram-v2
 | **ADR-08** | **Configurable static `BRL_TO_INR_RATE` & `DEMO_TODAY`** | Live FX API and system clock | System clock makes all 2016–2018 Olist orders expired; live FX breaks test reproducibility and adds external API failure points. |
 | **ADR-09** | **Pinned primary `:free` model**; `openrouter/openrouter/free` as fallback only | Using `openrouter/free` meta-router as primary | Meta-router can switch underlying models silently between requests, harming reproducibility and evaluation comparisons. |
 | **ADR-10** | **Atomic `BEGIN IMMEDIATE` refund writes** after explicit customer confirmation | Non-transactional check-then-insert or auto-writing without confirmation | Prevents race conditions past the duplicate/INR 5,000 checks and prevents accidental writes from ambiguous LLM extraction. |
+| **ADR-11** | **Fixed deterministic templates for refund preview & outcome** (no explainer or reviewer LLM call) | LLM `refund_preview_agent` / `refund_explainer_agent` + `reviewer_agent` | Eliminates hallucinated BRL/INR amounts/FX/dates, avoids unnecessary latency & OpenRouter `:free` quota burn (preview 4→2 calls, confirm 2→0 calls), and guarantees exact agreement with plain-Python rule decisions. |
 
 ---
 
