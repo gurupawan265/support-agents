@@ -64,6 +64,29 @@ def split_event_parts(event: Any) -> tuple[list[str], list[str]]:
     return thoughts, texts
 
 
+def _enforce_strict_object_schema(node: Any) -> Any:
+    """Recursively enforce `additionalProperties: False` and all keys in `required`.
+
+    Preserves `anyOf` containing `{"type": "null"}` so optional fields remain nullable
+    and the model never has to invent a value.
+    """
+    if isinstance(node, dict):
+        result = {k: _enforce_strict_object_schema(v) for k, v in node.items()}
+        props = result.get("properties")
+        if result.get("type") == "object" and isinstance(props, dict):
+            result["additionalProperties"] = False
+            result["required"] = list(props.keys())
+        return result
+    if isinstance(node, list):
+        return [_enforce_strict_object_schema(item) for item in node]
+    return node
+
+
+def build_strict_json_schema(schema: type[BaseModel]) -> dict[str, Any]:
+    """Build a strict JSON Schema compatible with both Groq and OpenRouter."""
+    return _enforce_strict_object_schema(schema.model_json_schema())
+
+
 def make_litellm_model(
     settings: Settings,
     *,
@@ -109,7 +132,7 @@ def make_litellm_model(
             "json_schema": {
                 "name": response_schema.__name__,
                 "strict": True,
-                "schema": response_schema.model_json_schema(),
+                "schema": build_strict_json_schema(response_schema),
             },
         }
     return LiteLlm(model=model_name, **kwargs)
