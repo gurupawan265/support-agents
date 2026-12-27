@@ -135,6 +135,7 @@ class SingleAgentBaseline:
                 trigger_code=trigger_code or "ESC-01",
                 message=summary or user_message,
             )
+            call_counter["count"] += esc.model_calls
             if esc.ok and esc.ticket_id:
                 escalated_ticket[0] = esc.ticket_id
                 return (
