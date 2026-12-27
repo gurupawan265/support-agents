@@ -86,3 +86,42 @@ def test_invalid_demo_today_rejected() -> None:
 def test_invalid_a2a_url_rejected() -> None:
     with pytest.raises(ValidationError):
         load_settings(_base_env(ESCALATION_A2A_URL="ftp://invalid-host"))
+
+
+def test_groq_provider_config_and_no_openrouter_extra_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    from support_system.agents.llm import make_litellm_model
+    from support_system.agents.router import RouterOutputSchema
+
+    settings = load_settings(
+        {
+            "LLM_PROVIDER": "groq",
+            "GROQ_API_KEY": "gsk_mock_key_value",
+            "GROQ_MODEL": "groq/openai/gpt-oss-120b",
+        },
+        env_file=None,
+    )
+    assert settings.llm_provider == "groq"
+    assert settings.active_model == "groq/openai/gpt-oss-120b"
+    assert settings.active_fallback_model is None
+    assert settings.openrouter_api_key is None
+
+    with pytest.raises(ValidationError):
+        load_settings({"LLM_PROVIDER": "groq", "GROQ_API_KEY": "your_groq_api_key_here"}, env_file=None)
+    with pytest.raises(ValidationError):
+        load_settings(
+            {"LLM_PROVIDER": "groq", "GROQ_API_KEY": "gsk_mock_key_value", "GROQ_MODEL": "openai/gpt-oss-120b"},
+            env_file=None,
+        )
+
+    captured: dict[str, object] = {}
+
+    def _fake_litellm(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("support_system.agents.llm.LiteLlm", _fake_litellm)
+    make_litellm_model(settings, response_schema=RouterOutputSchema)
+    assert captured["model"] == "groq/openai/gpt-oss-120b"
+    assert captured["num_retries"] == 0
+    assert "extra_body" not in captured  # OpenRouter-only reasoning params stripped for Groq
+    assert "response_format" in captured

@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Literal, Mapping
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 PLACEHOLDER_KEY = "your_openrouter_api_key_here"
+GROQ_PLACEHOLDER_KEY = "your_groq_api_key_here"
 
 
 class Settings(BaseModel):
@@ -18,9 +19,15 @@ class Settings(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    openrouter_api_key: SecretStr
+    llm_provider: Literal["openrouter", "groq"] = "openrouter"
+
+    openrouter_api_key: SecretStr | None = None
     openrouter_model: str = "openrouter/nvidia/nemotron-3.5-super-vl:free"
     openrouter_fallback_model: str | None = "openrouter/openrouter/free"
+
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "groq/openai/gpt-oss-120b"
+    groq_fallback_model: str | None = None
 
     app_env: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
@@ -38,11 +45,59 @@ class Settings(BaseModel):
 
     @field_validator("openrouter_api_key")
     @classmethod
-    def validate_api_key(cls, value: SecretStr) -> SecretStr:
+    def validate_openrouter_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
         raw = value.get_secret_value().strip()
         if not raw or raw == PLACEHOLDER_KEY:
-            raise ValueError("OPENROUTER_API_KEY must be set to a real key (not empty or placeholder).")
+            return None
         return SecretStr(raw)
+
+    @field_validator("groq_api_key")
+    @classmethod
+    def validate_groq_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw or raw == GROQ_PLACEHOLDER_KEY:
+            return None
+        return SecretStr(raw)
+
+    @field_validator("groq_model")
+    @classmethod
+    def validate_groq_model(cls, value: str) -> str:
+        model = value.strip()
+        if not model.startswith("groq/"):
+            raise ValueError("GROQ_MODEL must start with 'groq/'.")
+        return model
+
+    @field_validator("groq_fallback_model")
+    @classmethod
+    def validate_groq_fallback_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        model = value.strip()
+        if not model:
+            return None
+        if not model.startswith("groq/"):
+            raise ValueError("GROQ_FALLBACK_MODEL must start with 'groq/'.")
+        return model
+
+    @model_validator(mode="after")
+    def validate_active_provider_key(self) -> "Settings":
+        if self.llm_provider == "openrouter" and self.openrouter_api_key is None:
+            raise ValueError("OPENROUTER_API_KEY must be set to a real key (not empty or placeholder).")
+        if self.llm_provider == "groq" and self.groq_api_key is None:
+            raise ValueError("GROQ_API_KEY must be set to a real key (not empty or placeholder).")
+        return self
+
+    @property
+    def active_model(self) -> str:
+        return self.groq_model if self.llm_provider == "groq" else self.openrouter_model
+
+    @property
+    def active_fallback_model(self) -> str | None:
+        return self.groq_fallback_model if self.llm_provider == "groq" else self.openrouter_fallback_model
 
     @field_validator("openrouter_model")
     @classmethod
@@ -86,13 +141,16 @@ def load_settings(
     else:
         source = env
 
-    data: dict[str, object] = {
-        "openrouter_api_key": source.get("OPENROUTER_API_KEY", ""),
-    }
+    data: dict[str, object] = {}
 
     optional_map = {
+        "LLM_PROVIDER": "llm_provider",
+        "OPENROUTER_API_KEY": "openrouter_api_key",
         "OPENROUTER_MODEL": "openrouter_model",
         "OPENROUTER_FALLBACK_MODEL": "openrouter_fallback_model",
+        "GROQ_API_KEY": "groq_api_key",
+        "GROQ_MODEL": "groq_model",
+        "GROQ_FALLBACK_MODEL": "groq_fallback_model",
         "APP_ENV": "app_env",
         "LOG_LEVEL": "log_level",
         "DATABASE_PATH": "database_path",
@@ -108,7 +166,7 @@ def load_settings(
     for env_key, field_name in optional_map.items():
         if env_key in source and source[env_key] != "":
             data[field_name] = source[env_key]
-        elif env_key == "OPENROUTER_FALLBACK_MODEL" and env_key in source:
+        elif env_key in ("OPENROUTER_FALLBACK_MODEL", "GROQ_FALLBACK_MODEL") and env_key in source:
             data[field_name] = None
 
     return Settings.model_validate(data)

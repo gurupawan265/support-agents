@@ -53,7 +53,9 @@ class SingleAgentBaseline:
         agent_runner: Callable[[Any, str], Any] | None = None,
     ) -> None:
         # Fallback explicitly disabled for fair evaluation on the pinned primary model.
-        self.settings = settings.model_copy(update={"openrouter_fallback_model": None})
+        self.settings = settings.model_copy(
+            update={"openrouter_fallback_model": None, "groq_fallback_model": None}
+        )
         self.refunds_db_path = refunds_db_path
         self.escalation_client = escalation_client
         self.policies_dir = policies_dir
@@ -81,6 +83,7 @@ class SingleAgentBaseline:
         refund_status_holder: list[str | None] = [None]
         reason_code_holder: list[str | None] = [None]
         turn_tool_results: list[dict[str, Any]] = []
+        total_tokens = 0
 
         def search_policy(query: str) -> dict[str, Any]:
             """Retrieve synthetic demo store policy excerpts with section citations."""
@@ -185,6 +188,9 @@ class SingleAgentBaseline:
                 async for event in runner.run_async(
                     user_id="eval", session_id=sess.id, new_message=msg
                 ):
+                    usage = getattr(event, "usage_metadata", None)
+                    if usage is not None:
+                        total_tokens += int(getattr(usage, "total_token_count", 0) or 0)
                     for fn_resp in event.get_function_responses() or []:
                         turn_tool_results.append(
                             {
@@ -221,4 +227,5 @@ class SingleAgentBaseline:
             refund_status=refund_status_holder[0],
             reason_code=reason_code_holder[0],
             ticket_id=escalated_ticket[0],
+            total_tokens=total_tokens,
         )
