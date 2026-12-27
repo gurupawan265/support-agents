@@ -72,23 +72,37 @@ def make_litellm_model(
     disable_reasoning_output: bool = True,
     num_retries: int = 0,
 ) -> LiteLlm:
-    """Build a `LiteLlm` wrapper with OpenRouter structured outputs / reasoning settings.
+    """Build a `LiteLlm` wrapper for either OpenRouter or Groq.
 
     `num_retries=0` disables hidden LiteLLM internal HTTP retries so every single
     HTTP attempt is explicitly visible and counted by our request cap / budget tracker.
+    OpenRouter-only parameters (`extra_body.reasoning`, `extra_body.include_reasoning`)
+    are NEVER sent to Groq.
     """
-    os.environ["OPENROUTER_API_KEY"] = settings.openrouter_api_key.get_secret_value()
-    model_name = (
-        settings.openrouter_fallback_model
-        if (use_fallback and settings.openrouter_fallback_model)
-        else settings.openrouter_model
-    )
     kwargs: dict[str, Any] = {"num_retries": num_retries}
-    if disable_reasoning_output:
-        kwargs["extra_body"] = {
-            "reasoning": {"effort": "low"},
-            "include_reasoning": False,
-        }
+    if settings.llm_provider == "groq":
+        if settings.groq_api_key is None:
+            raise ValueError("GROQ_API_KEY is required when llm_provider='groq'.")
+        os.environ["GROQ_API_KEY"] = settings.groq_api_key.get_secret_value()
+        model_name = (
+            settings.groq_fallback_model
+            if (use_fallback and settings.groq_fallback_model)
+            else settings.groq_model
+        )
+    else:
+        if settings.openrouter_api_key is None:
+            raise ValueError("OPENROUTER_API_KEY is required when llm_provider='openrouter'.")
+        os.environ["OPENROUTER_API_KEY"] = settings.openrouter_api_key.get_secret_value()
+        model_name = (
+            settings.openrouter_fallback_model
+            if (use_fallback and settings.openrouter_fallback_model)
+            else settings.openrouter_model
+        )
+        if disable_reasoning_output:
+            kwargs["extra_body"] = {
+                "reasoning": {"effort": "low"},
+                "include_reasoning": False,
+            }
     if response_schema is not None:
         kwargs["response_format"] = {
             "type": "json_schema",

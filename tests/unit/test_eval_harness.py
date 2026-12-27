@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 import sqlite3
 from collections import Counter
 from pathlib import Path
@@ -16,9 +17,19 @@ from support_system.db.loader import build_store_db
 from support_system.db.refunds_db import init_refunds_db
 from support_system.eval.harness import (
     DEFAULT_CASES_PATH,
+    DEFAULT_GROQ_RESULTS_PATH,
+    DEFAULT_RESULTS_PATH,
+    RatePacer,
+    _percentile,
+    default_results_path_for_provider,
+    estimate_case_worst_case_calls,
     estimate_requests,
+    load_completed_keys,
     load_eval_cases,
+    pair_worst_case_calls,
+    parse_retry_after_seconds,
     run_evaluation,
+    run_paired_evaluation,
     score_case,
     seed_temp_refunds_db,
     summarize_results,
@@ -286,6 +297,8 @@ def test_harness_resumes_and_enforces_cap(tmp_path: Path) -> None:
             )
 
     runner = _FakeRunner()
+    # Worst-case budget for each policy case on multi is 7.
+    # Case 1: 0+7<=10 (runs, uses 2); Case 2: 2+7<=10 (runs, uses 2 -> 4); Case 3: 4+7>10 (stops).
     r1 = asyncio.run(
         run_evaluation(
             settings=settings,
@@ -293,7 +306,7 @@ def test_harness_resumes_and_enforces_cap(tmp_path: Path) -> None:
             results_path=results_path,
             system_name="multi",
             runner_obj=runner,
-            max_requests=4,
+            max_requests=10,
         )
     )
     assert r1["cases_run"] == 2
@@ -306,7 +319,228 @@ def test_harness_resumes_and_enforces_cap(tmp_path: Path) -> None:
             results_path=results_path,
             system_name="multi",
             runner_obj=runner,
-            max_requests=10,
+            max_requests=20,
         )
     )
     assert r2["cases_run"] == 2
+
+
+def test_paired_evaluation_order_budget_metadata_and_resume(tmp_path: Path) -> None:
+    settings, _ = _setup_store(tmp_path)
+    cases = {c.id: c for c in load_eval_cases(DEFAULT_CASES_PATH)}
+    subset = [cases["P02"], cases["O02"]]
+    results_path = tmp_path / "eval" / "results" / "pilot.jsonl"
+    assert DEFAULT_RESULTS_PATH.parts[:2] == ("eval", "results")
+
+    order: list[str] = []
+
+    class _OrderedRunner:
+        def __init__(self, label: str, calls: int) -> None:
+            self.label = label
+            self.calls = calls
+
+        async def handle_message(self, *, session: Any, user_message: str) -> WorkflowResult:
+            order.append(self.label)
+            return WorkflowResult(
+                route="policy" if self.label == "multi" else "single_baseline",
+                answer="health_beauty perfumery food_drink watches_gifts",
+                model_calls=self.calls,
+                latency_s=1.5,
+            )
+
+    # One pair (P02) needs multi(7) + single(5) = 12 worst-case calls.
+    # max_requests=15 must run P02 on BOTH systems and STOP before O02 (never exceed cap).
+    assert pair_worst_case_calls(subset[0]) == 12
+    r1 = asyncio.run(
+        run_paired_evaluation(
+            settings=settings,
+            cases=subset,
+            multi_runner=_OrderedRunner("multi", 6),
+            single_runner=_OrderedRunner("single", 5),
+            results_path=results_path,
+            max_requests=15,
+        )
+    )
+    assert order == ["multi", "single"]
+    assert r1["cases_completed"] == 1
+    assert r1["requests_used"] == 11
+    assert r1["requests_used"] <= r1["max_requests"]
+    assert r1["stopped_due_to_cap"] is True
+
+    rows = [json.loads(l) for l in results_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(rows) == 2
+    assert [r["system"] for r in rows] == ["multi", "single"]
+    for row in rows:
+        assert row["git_commit"]
+        assert row["served_model"] == settings.openrouter_model
+        assert row["run_date"]
+
+    # Resume runs the remaining case (O02) on both systems.
+    r2 = asyncio.run(
+        run_paired_evaluation(
+            settings=settings,
+            cases=subset,
+            multi_runner=_OrderedRunner("multi", 4),
+            single_runner=_OrderedRunner("single", 2),
+            results_path=results_path,
+            max_requests=20,
+        )
+    )
+    assert r2["cases_completed"] == 1
+    assert r2["runs_executed"] == 2
+    assert order == ["multi", "single", "multi", "single"]
+    assert estimate_case_worst_case_calls(cases["R01"], "multi") == 4
+
+
+def test_percentile_linear_interpolation_and_baseline_a2a_count(tmp_path: Path) -> None:
+    # Real 6-case single-agent pilot latencies.
+    lats = [3.947, 4.725, 4.786, 8.305, 27.178, 28.953]
+    assert _percentile(lats, 0.50) == 6.55
+    assert _percentile(lats, 0.95) == 28.51
+    assert _percentile([10.0], 0.95) == 10.0
+
+    results_path = tmp_path / "p95.jsonl"
+    rows = [
+        {
+            "system": "single",
+            "case_id": f"C{i}",
+            "status": "pass",
+            "route_ok": None,
+            "forbidden_facts_ok": True,
+            "db_check_ok": True,
+            "latency_s": v,
+            "model_calls": 2,
+            "needs_manual_review": False,
+        }
+        for i, v in enumerate(lats)
+    ]
+    results_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    summary = summarize_results(results_path)
+    assert summary["single"]["latency_p50_s"] == 6.55
+    assert summary["single"]["latency_p95_s"] == 28.51
+
+    # Verify baseline counts A2A server summary calls.
+    settings, refunds_db = _setup_store(tmp_path)
+
+    class _FakeEscClient:
+        async def escalate(self, **kwargs: Any) -> Any:
+            return type("Esc", (), {"ok": True, "ticket_id": "TKT-1", "status": "open", "model_calls": 1})()
+
+    async def _call_esc_runner(agent: Any, prompt: str) -> str:
+        esc_tool = [t for t in agent.tools if getattr(t, "__name__", "") == "escalate_to_human"][0]
+        return await esc_tool("ESC-01", "Need help")
+
+    baseline = SingleAgentBaseline(
+        settings=settings,
+        refunds_db_path=refunds_db,
+        escalation_client=_FakeEscClient(),
+        agent_runner=_call_esc_runner,
+    )
+    res = asyncio.run(
+        baseline.handle_message(
+            session=type("Sess", (), {"customer_unique_id": "c8460e4251689ba205045f3ea17884a1"})(),
+            user_message="I need a human",
+        )
+    )
+    assert res.escalated is True
+    assert res.model_calls == 2  # 1 baseline call + 1 A2A summary call
+
+
+def test_paired_evaluation_respects_max_tokens_cap(tmp_path: Path) -> None:
+    settings, _ = _setup_store(tmp_path)
+    groq_settings = load_settings(
+        {
+            "LLM_PROVIDER": "groq",
+            "GROQ_API_KEY": "gsk_mock_key_value",
+            "GROQ_MODEL": "groq/openai/gpt-oss-120b",
+            "DATABASE_PATH": str(settings.database_path),
+        },
+        env_file=None,
+    )
+    cases = {c.id: c for c in load_eval_cases(DEFAULT_CASES_PATH)}
+    subset = [cases["P02"], cases["O02"]]
+    results_path = tmp_path / "tokens.jsonl"
+
+    class _TokRunner:
+        def __init__(self, label: str, toks: int) -> None:
+            self.label = label
+            self.toks = toks
+
+        async def handle_message(self, *, session: Any, user_message: str) -> WorkflowResult:
+            return WorkflowResult(
+                route="policy" if self.label == "multi" else "single_baseline",
+                answer="health_beauty perfumery food_drink watches_gifts",
+                model_calls=2,
+                latency_s=0.6,
+                total_tokens=self.toks,
+            )
+
+    # P02 worst-case tokens = (7 + 5) * 1500 = 18000; cap=20000 runs P02 (uses 8000) and stops before O02 (8000+18000 > 20000).
+    res = asyncio.run(
+        run_paired_evaluation(
+            settings=groq_settings,
+            cases=subset,
+            multi_runner=_TokRunner("multi", 5000),
+            single_runner=_TokRunner("single", 3000),
+            results_path=results_path,
+            max_requests=50,
+            max_tokens=20000,
+        )
+    )
+    assert res["cases_completed"] == 1
+    assert res["tokens_used"] == 8000
+    assert res["stopped_due_to_cap"] is True
+    rows = [json.loads(l) for l in results_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(rows) == 2
+    assert rows[0]["provider"] == "groq"
+    assert rows[0]["served_model"] == "groq/openai/gpt-oss-120b"
+    assert rows[0]["total_tokens"] == 5000
+    assert rows[1]["total_tokens"] == 3000
+
+
+def test_rate_pacer_retry_after_and_latency_exclusion() -> None:
+    now = [0.0]
+    slept: list[float] = []
+
+    async def _fake_sleep(dt: float) -> None:
+        slept.append(dt)
+        now[0] += dt
+
+    pacer = RatePacer(rpm=10, tpm=8000, clock=lambda: now[0], sleep=_fake_sleep)
+    assert parse_retry_after_seconds(("RateLimitError: retry-after: 12.5",)) == 12.5
+    assert parse_retry_after_seconds(("Please try again in 4.2s",)) == 4.2
+
+    # First batch consumes 7 calls & 5000 tokens -> fits immediately (no sleep).
+    w1 = asyncio.run(pacer.wait_for_budget(7, 5000))
+    assert w1 == 0.0
+    pacer.record(7, 5000, retry_after_s=10.0)
+
+    # Next batch needs 4 calls (7+4>10 RPM) -> must wait past the 60s sliding window (>=10s cooldown).
+    w2 = asyncio.run(pacer.wait_for_budget(4, 2000))
+    assert w2 >= 60.0
+    assert pacer.total_wait_s == w2
+    assert slept
+
+
+def test_resume_filters_by_provider_model_commit_and_retries_429(tmp_path: Path) -> None:
+    assert default_results_path_for_provider("groq") == DEFAULT_GROQ_RESULTS_PATH
+    assert default_results_path_for_provider("openrouter") == DEFAULT_RESULTS_PATH
+
+    p = tmp_path / "groq.jsonl"
+    rows = [
+        {"system": "multi", "case_id": "P02", "provider": "groq", "served_model": "groq/openai/gpt-oss-120b", "git_commit": "abc1234", "status": "pass"},
+        {"system": "multi", "case_id": "O02", "provider": "groq", "served_model": "groq/openai/gpt-oss-120b", "git_commit": "abc1234", "status": "rate_limited"},
+        {"system": "multi", "case_id": "R01", "provider": "openrouter", "served_model": "groq/openai/gpt-oss-120b", "git_commit": "abc1234", "status": "pass"},
+        {"system": "multi", "case_id": "E01", "provider": "groq", "served_model": "groq/other-model", "git_commit": "abc1234", "status": "pass"},
+        {"system": "multi", "case_id": "X01", "provider": "groq", "served_model": "groq/openai/gpt-oss-120b", "git_commit": "old9999", "status": "pass"},
+    ]
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    done = load_completed_keys(
+        p,
+        provider="groq",
+        served_model="groq/openai/gpt-oss-120b",
+        git_commit="abc1234",
+    )
+    # Only exact match AND non-rate_limited is skipped; O02 (429), R01 (other provider), E01 (other model), X01 (other commit) MUST rerun.
+    assert done == {("multi", "P02")}

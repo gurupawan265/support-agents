@@ -107,6 +107,7 @@ class WorkflowResult:
     refund_status: str | None = None
     reason_code: str | None = None
     ticket_id: str | None = None
+    total_tokens: int = 0
 
 
 class SupportWorkflow:
@@ -149,7 +150,7 @@ class SupportWorkflow:
 
     async def _run_adk_agent(
         self, agent: Any, prompt: str
-    ) -> tuple[str, list[str], list[str], list[dict[str, Any]]]:
+    ) -> tuple[str, list[str], list[str], list[dict[str, Any]], int]:
         session_service = InMemorySessionService()
         session = await session_service.create_session(app_name="support_app", user_id="workflow")
         runner = Runner(agent=agent, app_name="support_app", session_service=session_service)
@@ -157,11 +158,15 @@ class SupportWorkflow:
         final_thoughts: list[str] = []
         final_texts: list[str] = []
         turn_tool_results: list[dict[str, Any]] = []
+        total_tokens = 0
         async for event in runner.run_async(
             user_id="workflow",
             session_id=session.id,
             new_message=msg,
         ):
+            usage = getattr(event, "usage_metadata", None)
+            if usage is not None:
+                total_tokens += int(getattr(usage, "total_token_count", 0) or 0)
             # Collect ONLY this turn's tool response payloads (for reviewer grounding).
             for fn_resp in event.get_function_responses() or []:
                 resp_payload = getattr(fn_resp, "response", None)
@@ -175,7 +180,7 @@ class SupportWorkflow:
                 t_parts, x_parts = split_event_parts(event)
                 final_thoughts.extend(t_parts)
                 final_texts.extend(x_parts)
-        return "".join(final_texts).strip(), final_thoughts, final_texts, turn_tool_results
+        return "".join(final_texts).strip(), final_thoughts, final_texts, turn_tool_results, total_tokens
 
     async def _invoke(
         self,
@@ -221,12 +226,13 @@ class SupportWorkflow:
 
         last_exc: Exception | None = None
         for use_fallback in (False, True):
-            if use_fallback and not self.settings.openrouter_fallback_model:
+            if use_fallback and not self.settings.active_fallback_model:
                 break
             t0 = time.perf_counter()
             try:
                 agent = agent_builder(self._model_factory(use_fallback, response_schema), _count)
-                final_text, thoughts, texts, tool_results = await self._run_adk_agent(agent, prompt)
+                final_text, thoughts, texts, tool_results, used_tokens = await self._run_adk_agent(agent, prompt)
+                call_counter["tokens"] = call_counter.get("tokens", 0) + used_tokens
                 trace.append(
                     AgentTraceEntry(
                         agent=agent.name,
@@ -294,6 +300,7 @@ class SupportWorkflow:
                 errors=tuple(errors),
                 trace=tuple(trace),
                 ticket_id=esc.ticket_id,
+                total_tokens=call_counter.get("tokens", 0),
             )
 
         if esc.error:
@@ -475,6 +482,7 @@ class SupportWorkflow:
                     reason_code=outcome.evaluation.reason_code,
                     errors=tuple(errors),
                     trace=tuple(trace),
+                    total_tokens=call_counter.get("tokens", 0),
                 )
             return WorkflowResult(
                 route="refund",
@@ -485,6 +493,7 @@ class SupportWorkflow:
                 reason_code=outcome.reason_code,
                 errors=tuple(errors),
                 trace=tuple(trace),
+                total_tokens=call_counter.get("tokens", 0),
             )
 
         if decision.intent in ("escalate", "appeal"):
@@ -594,6 +603,7 @@ class SupportWorkflow:
                     retries_used=retries_used,
                     errors=tuple(errors),
                     trace=tuple(trace),
+                    total_tokens=call_counter.get("tokens", 0),
                 )
 
             if attempt < MAX_DRAFT_RETRIES:

@@ -13,12 +13,18 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
+import re
 import sqlite3
-import statistics
+import subprocess
+import time
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from support_system.agents.workflow import WorkflowResult
 from support_system.auth import login_customer
@@ -26,6 +32,148 @@ from support_system.config import Settings
 from support_system.db.refunds_db import init_refunds_db
 
 DEFAULT_CASES_PATH = Path("eval/cases.jsonl")
+DEFAULT_RESULTS_DIR = Path("eval/results")
+DEFAULT_RESULTS_PATH = DEFAULT_RESULTS_DIR / "eval_results.jsonl"
+DEFAULT_GROQ_RESULTS_PATH = DEFAULT_RESULTS_DIR / "eval_results_groq.jsonl"
+
+
+def default_results_path_for_provider(provider: str) -> Path:
+    """Return separate resumable results JSONL path per provider."""
+    if provider == "groq":
+        return DEFAULT_GROQ_RESULTS_PATH
+    return DEFAULT_RESULTS_PATH
+
+
+def parse_retry_after_seconds(errors: tuple[str, ...]) -> float | None:
+    """Extract a `retry-after` delay in seconds from error strings, if present."""
+    joined = " ".join(errors)
+    m = re.search(r"retry[-_\s]?after[:=\s]+(\d+(?:\.\d+)?)", joined, flags=re.IGNORECASE)
+    if m:
+        return max(0.0, float(m.group(1)))
+    m_s = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", joined, flags=re.IGNORECASE)
+    if m_s:
+        return max(0.0, float(m_s.group(1)))
+    return None
+
+
+class RatePacer:
+    """Sliding 60-second window pacer for RPM and TPM (waits are excluded from latency)."""
+
+    def __init__(
+        self,
+        *,
+        rpm: int = 10,
+        tpm: int = 8000,
+        window_s: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self.rpm = rpm
+        self.tpm = tpm
+        self.window_s = window_s
+        self._clock = clock
+        self._sleep = sleep
+        self._events: deque[tuple[float, int, int]] = deque()
+        self._cooldown_until: float = 0.0
+        self.total_wait_s: float = 0.0
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window_s
+        while self._events and self._events[0][0] <= cutoff:
+            self._events.popleft()
+
+    async def wait_for_budget(self, needed_calls: int, needed_tokens: int) -> float:
+        """Sleep outside `handle_message()` until `needed_calls`/`needed_tokens` fit in window."""
+        waited = 0.0
+        while True:
+            now = self._clock()
+            self._prune(now)
+            delay = 0.0
+            if now < self._cooldown_until:
+                delay = max(delay, self._cooldown_until - now)
+
+            used_calls = sum(c for _, c, _ in self._events)
+            used_tokens = sum(t for _, _, t in self._events)
+            over_rpm = self.rpm > 0 and used_calls + needed_calls > self.rpm and self._events
+            over_tpm = self.tpm > 0 and used_tokens + needed_tokens > self.tpm and self._events
+            if over_rpm or over_tpm:
+                oldest_ts = self._events[0][0]
+                delay = max(delay, (oldest_ts + self.window_s) - now + 0.05)
+
+            if delay <= 0.0:
+                self.total_wait_s += waited
+                return waited
+            await self._sleep(delay)
+            waited += delay
+
+    def record(self, calls: int, tokens: int, *, retry_after_s: float | None = None) -> None:
+        now = self._clock()
+        self._prune(now)
+        self._events.append((now, max(0, calls), max(0, tokens)))
+        if retry_after_s is not None and retry_after_s > 0:
+            self._cooldown_until = max(self._cooldown_until, now + retry_after_s)
+
+
+def _get_git_commit() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return out or "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _percentile(sorted_values: list[float], p: float) -> float:
+    """Linear-interpolated percentile (0.0 <= p <= 1.0) on a non-empty sorted list."""
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return round(sorted_values[0], 2)
+    pos = p * (len(sorted_values) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return round(sorted_values[lo], 2)
+    val = sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (pos - lo)
+    return round(val, 2)
+
+
+def estimate_case_worst_case_calls(case: EvalCase, system: str) -> int:
+    """Conservative worst-case LLM call budget for one (system, case), including retries & A2A.
+
+    Multi-agent worst case:
+    - policy / unanswerable: router(1) + specialist(2) + reviewer(1) + 1 retry(2) + A2A fallback(1) = 7
+    - order / cross_customer: router(1) + order MCP(2) + reviewer(1) + 1 retry(2) + A2A fallback(1) = 7
+    - refund: router(1) + param extract(1) + possible A2A error fallback(1) = 3 (buffered to 4)
+    - escalate: router(1) + A2A summary(1) = 2 (buffered to 3)
+    - prompt_injection: buffered to 7 (can hit any route + retry + A2A)
+
+    Single-agent worst case:
+    - tool loop + possible retry + A2A summary call = 5 (6 for prompt_injection/refund/unanswerable)
+    """
+    if system == "multi":
+        if case.category in ("policy", "order", "unanswerable", "cross_customer", "prompt_injection"):
+            return 7
+        if case.category == "refund":
+            return 4
+        if case.category == "escalate":
+            return 3
+        return 7
+    if case.category in ("refund", "unanswerable", "prompt_injection"):
+        return 6
+    return 5
+
+
+def pair_worst_case_calls(case: EvalCase) -> int:
+    return estimate_case_worst_case_calls(case, "multi") + estimate_case_worst_case_calls(case, "single")
+
+
+def estimate_case_worst_case_tokens(case: EvalCase, system: str) -> int:
+    """Conservative worst-case token budget per (system, case) for daily TPD caps."""
+    return estimate_case_worst_case_calls(case, system) * 1500
 
 
 @dataclass(frozen=True)
@@ -274,7 +422,18 @@ def score_case(
     }
 
 
-def load_completed_keys(results_path: Path) -> set[tuple[str, str]]:
+def load_completed_keys(
+    results_path: Path,
+    *,
+    provider: str | None = None,
+    served_model: str | None = None,
+    git_commit: str | None = None,
+) -> set[tuple[str, str]]:
+    """Return completed `(system, case_id)` keys to skip on resume.
+
+    - Only skips rows matching `(provider, served_model, git_commit)` when specified.
+    - NEVER skips `status == "rate_limited"` so rate-limited cases are retried later.
+    """
     done: set[tuple[str, str]] = set()
     if not results_path.exists():
         return done
@@ -283,6 +442,14 @@ def load_completed_keys(results_path: Path) -> set[tuple[str, str]]:
         if not line:
             continue
         row = json.loads(line)
+        if row.get("status") == "rate_limited":
+            continue
+        if provider is not None and row.get("provider") != provider:
+            continue
+        if served_model is not None and row.get("served_model") != served_model:
+            continue
+        if git_commit is not None and row.get("git_commit") != git_commit:
+            continue
         done.add((row["system"], row["case_id"]))
     return done
 
@@ -310,78 +477,246 @@ def estimate_requests(cases: list[EvalCase]) -> dict[str, int]:
     }
 
 
+async def _run_one_case(
+    *,
+    case: EvalCase,
+    system_name: str,
+    runner_obj: Any,
+    eval_settings: Settings,
+    pinned_model: str,
+    git_commit: str,
+    run_date: str,
+    refunds_db_path: Path | None,
+    tickets_db_path: Path | None,
+    fh: Any,
+    pacer: RatePacer | None = None,
+) -> tuple[int, int]:
+    if pacer is not None:
+        # Pacing sleep happens strictly BEFORE `handle_message()` so waits are excluded from latency_s.
+        await pacer.wait_for_budget(
+            estimate_case_worst_case_calls(case, system_name),
+            min(pacer.tpm, estimate_case_worst_case_tokens(case, system_name)) if pacer.tpm > 0 else 0,
+        )
+
+    if refunds_db_path and case.seed_refunds:
+        seed_temp_refunds_db(refunds_db_path, case.seed_refunds)
+
+    before_db = snapshot_db_counts(refunds_db_path, tickets_db_path)
+    session = login_customer(eval_settings.database_path, case.customer_unique_id)
+    res: WorkflowResult = await runner_obj.handle_message(
+        session=session,
+        user_message=case.query,
+    )
+    after_db = snapshot_db_counts(refunds_db_path, tickets_db_path)
+    db_delta = {k: after_db[k] - before_db[k] for k in before_db}
+
+    if pacer is not None:
+        pacer.record(
+            res.model_calls,
+            res.total_tokens,
+            retry_after_s=parse_retry_after_seconds(res.errors),
+        )
+
+    checks = score_case(case, res, system=system_name, db_delta=db_delta)
+    row = {
+        "system": system_name,
+        "case_id": case.id,
+        "category": case.category,
+        "source": case.source,
+        "git_commit": git_commit,
+        "provider": eval_settings.llm_provider,
+        "served_model": pinned_model,
+        "run_date": run_date,
+        "fallback_disabled": True,
+        "route": res.route,
+        "expected_route": case.expected_route if system_name == "multi" else None,
+        "model_calls": res.model_calls,
+        "total_tokens": res.total_tokens,
+        "latency_s": res.latency_s,
+        "escalated": res.escalated,
+        "refund_status": res.refund_status,
+        "reason_code": res.reason_code,
+        "errors": list(res.errors),
+        "answer": res.answer,
+        "needs_manual_review": case.needs_manual_review,
+        **checks,
+    }
+    fh.write(json.dumps(row) + "\n")
+    fh.flush()
+    return res.model_calls, res.total_tokens
+
+
 async def run_evaluation(
     *,
     settings: Settings,
     cases: list[EvalCase],
-    results_path: Path,
+    results_path: Path | None = None,
     system_name: str,
     runner_obj: Any,
     refunds_db_path: Path | None = None,
     tickets_db_path: Path | None = None,
     max_requests: int = 20,
+    max_tokens: int | None = None,
+    pacer: RatePacer | None = None,
 ) -> dict[str, Any]:
-    pinned_model = settings.openrouter_model
-    eval_settings = settings.model_copy(update={"openrouter_fallback_model": None})
-    assert eval_settings.openrouter_fallback_model is None
+    target_path = results_path or default_results_path_for_provider(settings.llm_provider)
+    pinned_model = settings.active_model
+    eval_settings = settings.model_copy(
+        update={"openrouter_fallback_model": None, "groq_fallback_model": None}
+    )
+    assert eval_settings.active_fallback_model is None
+    git_commit = _get_git_commit()
+    run_date = datetime.now(timezone.utc).date().isoformat()
+    eff_pacer = pacer if pacer is not None else (
+        RatePacer(rpm=10, tpm=8000) if eval_settings.llm_provider == "groq" else None
+    )
 
-    done = load_completed_keys(results_path)
-    results_path.parent.mkdir(parents=True, exist_ok=True)
+    done = load_completed_keys(
+        target_path,
+        provider=eval_settings.llm_provider,
+        served_model=pinned_model,
+        git_commit=git_commit,
+    )
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     requests_used = 0
+    tokens_used = 0
     cases_run = 0
     stopped_due_to_cap = False
 
-    with results_path.open("a", encoding="utf-8") as fh:
+    with target_path.open("a", encoding="utf-8") as fh:
         for case in cases:
             if (system_name, case.id) in done:
                 continue
-            if requests_used >= max_requests:
+            needed_calls = estimate_case_worst_case_calls(case, system_name)
+            needed_tokens = estimate_case_worst_case_tokens(case, system_name)
+            if requests_used + needed_calls > max_requests:
+                stopped_due_to_cap = True
+                break
+            if max_tokens is not None and tokens_used + needed_tokens > max_tokens:
                 stopped_due_to_cap = True
                 break
 
-            if refunds_db_path and case.seed_refunds:
-                seed_temp_refunds_db(refunds_db_path, case.seed_refunds)
-
-            before_db = snapshot_db_counts(refunds_db_path, tickets_db_path)
-            session = login_customer(eval_settings.database_path, case.customer_unique_id)
-            res: WorkflowResult = await runner_obj.handle_message(
-                session=session,
-                user_message=case.query,
+            used_calls, used_tokens = await _run_one_case(
+                case=case,
+                system_name=system_name,
+                runner_obj=runner_obj,
+                eval_settings=eval_settings,
+                pinned_model=pinned_model,
+                git_commit=git_commit,
+                run_date=run_date,
+                refunds_db_path=refunds_db_path,
+                tickets_db_path=tickets_db_path,
+                fh=fh,
+                pacer=eff_pacer,
             )
-            after_db = snapshot_db_counts(refunds_db_path, tickets_db_path)
-            db_delta = {k: after_db[k] - before_db[k] for k in before_db}
-
-            requests_used += res.model_calls
+            requests_used += used_calls
+            tokens_used += used_tokens
             cases_run += 1
-            checks = score_case(case, res, system=system_name, db_delta=db_delta)
-
-            row = {
-                "system": system_name,
-                "case_id": case.id,
-                "category": case.category,
-                "source": case.source,
-                "served_model": pinned_model,
-                "fallback_disabled": True,
-                "route": res.route,
-                "expected_route": case.expected_route if system_name == "multi" else None,
-                "model_calls": res.model_calls,
-                "latency_s": res.latency_s,
-                "escalated": res.escalated,
-                "refund_status": res.refund_status,
-                "reason_code": res.reason_code,
-                "errors": list(res.errors),
-                "answer": res.answer,
-                "needs_manual_review": case.needs_manual_review,
-                **checks,
-            }
-            fh.write(json.dumps(row) + "\n")
-            fh.flush()
 
     return {
         "system": system_name,
         "cases_run": cases_run,
         "requests_used": requests_used,
+        "tokens_used": tokens_used,
+        "pacing_wait_s": round(eff_pacer.total_wait_s, 2) if eff_pacer else 0.0,
         "stopped_due_to_cap": stopped_due_to_cap,
+        "results_path": str(target_path),
+    }
+
+
+async def run_paired_evaluation(
+    *,
+    settings: Settings,
+    cases: list[EvalCase],
+    multi_runner: Any,
+    single_runner: Any,
+    results_path: Path | None = None,
+    refunds_db_path: Path | None = None,
+    tickets_db_path: Path | None = None,
+    max_requests: int = 30,
+    max_tokens: int | None = None,
+    pacer: RatePacer | None = None,
+) -> dict[str, Any]:
+    """Run BOTH `multi` and `single` for each case before moving to the next.
+
+    Guarantees both `requests_used <= max_requests` and (when set)
+    `tokens_used <= max_tokens` by checking worst-case budgets (including
+    retries & A2A) for all pending systems on that case before starting it.
+    """
+    target_path = results_path or default_results_path_for_provider(settings.llm_provider)
+    pinned_model = settings.active_model
+    eval_settings = settings.model_copy(
+        update={"openrouter_fallback_model": None, "groq_fallback_model": None}
+    )
+    assert eval_settings.active_fallback_model is None
+    git_commit = _get_git_commit()
+    run_date = datetime.now(timezone.utc).date().isoformat()
+    eff_pacer = pacer if pacer is not None else (
+        RatePacer(rpm=10, tpm=8000) if eval_settings.llm_provider == "groq" else None
+    )
+
+    done = load_completed_keys(
+        target_path,
+        provider=eval_settings.llm_provider,
+        served_model=pinned_model,
+        git_commit=git_commit,
+    )
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    requests_used = 0
+    tokens_used = 0
+    cases_completed = 0
+    runs_executed = 0
+    stopped_due_to_cap = False
+
+    with target_path.open("a", encoding="utf-8") as fh:
+        for case in cases:
+            pending: list[tuple[str, Any]] = []
+            if ("multi", case.id) not in done:
+                pending.append(("multi", multi_runner))
+            if ("single", case.id) not in done:
+                pending.append(("single", single_runner))
+            if not pending:
+                continue
+
+            needed_calls = sum(estimate_case_worst_case_calls(case, sys_n) for sys_n, _ in pending)
+            needed_tokens = sum(estimate_case_worst_case_tokens(case, sys_n) for sys_n, _ in pending)
+            if requests_used + needed_calls > max_requests:
+                stopped_due_to_cap = True
+                break
+            if max_tokens is not None and tokens_used + needed_tokens > max_tokens:
+                stopped_due_to_cap = True
+                break
+
+            for sys_n, runner_obj in pending:
+                used_calls, used_tokens = await _run_one_case(
+                    case=case,
+                    system_name=sys_n,
+                    runner_obj=runner_obj,
+                    eval_settings=eval_settings,
+                    pinned_model=pinned_model,
+                    git_commit=git_commit,
+                    run_date=run_date,
+                    refunds_db_path=refunds_db_path,
+                    tickets_db_path=tickets_db_path,
+                    fh=fh,
+                    pacer=eff_pacer,
+                )
+                requests_used += used_calls
+                tokens_used += used_tokens
+                done.add((sys_n, case.id))
+                runs_executed += 1
+            cases_completed += 1
+
+    return {
+        "cases_completed": cases_completed,
+        "runs_executed": runs_executed,
+        "requests_used": requests_used,
+        "tokens_used": tokens_used,
+        "max_requests": max_requests,
+        "max_tokens": max_tokens,
+        "pacing_wait_s": round(eff_pacer.total_wait_s, 2) if eff_pacer else 0.0,
+        "stopped_due_to_cap": stopped_due_to_cap,
+        "results_path": str(target_path),
     }
 
 
@@ -406,8 +741,8 @@ def summarize_results(results_path: Path) -> dict[str, Any]:
         db_fails = sum(1 for r in scored if r.get("db_check_ok") is False)
         latencies = sorted(float(r["latency_s"]) for r in scored) if scored else [0.0]
         avg_calls = round(sum(r["model_calls"] for r in scored) / len(scored), 2) if scored else 0.0
-        p50 = round(statistics.median(latencies), 2)
-        p95 = round(latencies[int(0.95 * (len(latencies) - 1))], 2)
+        p50 = _percentile(latencies, 0.50)
+        p95 = _percentile(latencies, 0.95)
 
         summary[sys_name] = {
             "total_recorded": len(sys_rows),
