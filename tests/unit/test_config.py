@@ -125,3 +125,28 @@ def test_groq_provider_config_and_no_openrouter_extra_body(monkeypatch: pytest.M
     assert captured["num_retries"] == 0
     assert "extra_body" not in captured  # OpenRouter-only reasoning params stripped for Groq
     assert "response_format" in captured
+
+
+def test_all_strict_json_schemas_list_every_property_and_keep_nullables() -> None:
+    from support_system.agents.llm import build_strict_json_schema
+    from support_system.agents.refund import RefundParamsSchema
+    from support_system.agents.reviewer import ReviewerOutputSchema
+    from support_system.agents.router import RouterOutputSchema
+
+    for model_cls in (RouterOutputSchema, ReviewerOutputSchema, RefundParamsSchema):
+        js = build_strict_json_schema(model_cls)
+        assert js["type"] == "object"
+        assert js["additionalProperties"] is False
+        assert set(js["required"]) == set(js["properties"].keys())
+
+    # Optional refund fields must still explicitly accept null so the model never invents one.
+    refund_js = build_strict_json_schema(RefundParamsSchema)
+    for opt_field in ("order_id", "order_item_id"):
+        any_of = refund_js["properties"][opt_field]["anyOf"]
+        assert any(branch.get("type") == "null" for branch in any_of)
+    # Null values still validate cleanly in Pydantic.
+    parsed = RefundParamsSchema.model_validate(
+        {"order_id": None, "order_item_id": None, "is_damaged": False, "claim_freight": False, "reason": ""}
+    )
+    assert parsed.order_id is None
+    assert parsed.order_item_id is None
