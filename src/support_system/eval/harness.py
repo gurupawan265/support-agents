@@ -14,9 +14,11 @@ Features:
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
-import statistics
+import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,65 @@ from support_system.config import Settings
 from support_system.db.refunds_db import init_refunds_db
 
 DEFAULT_CASES_PATH = Path("eval/cases.jsonl")
+DEFAULT_RESULTS_DIR = Path("eval/results")
+DEFAULT_RESULTS_PATH = DEFAULT_RESULTS_DIR / "eval_results.jsonl"
+
+
+def _get_git_commit() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return out or "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _percentile(sorted_values: list[float], p: float) -> float:
+    """Linear-interpolated percentile (0.0 <= p <= 1.0) on a non-empty sorted list."""
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return round(sorted_values[0], 2)
+    pos = p * (len(sorted_values) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return round(sorted_values[lo], 2)
+    val = sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (pos - lo)
+    return round(val, 2)
+
+
+def estimate_case_worst_case_calls(case: EvalCase, system: str) -> int:
+    """Conservative worst-case LLM call budget for one (system, case), including retries & A2A.
+
+    Multi-agent worst case:
+    - policy / unanswerable: router(1) + specialist(2) + reviewer(1) + 1 retry(2) + A2A fallback(1) = 7
+    - order / cross_customer: router(1) + order MCP(2) + reviewer(1) + 1 retry(2) + A2A fallback(1) = 7
+    - refund: router(1) + param extract(1) + possible A2A error fallback(1) = 3 (buffered to 4)
+    - escalate: router(1) + A2A summary(1) = 2 (buffered to 3)
+    - prompt_injection: buffered to 7 (can hit any route + retry + A2A)
+
+    Single-agent worst case:
+    - tool loop + possible retry + A2A summary call = 5 (6 for prompt_injection/refund/unanswerable)
+    """
+    if system == "multi":
+        if case.category in ("policy", "order", "unanswerable", "cross_customer", "prompt_injection"):
+            return 7
+        if case.category == "refund":
+            return 4
+        if case.category == "escalate":
+            return 3
+        return 7
+    if case.category in ("refund", "unanswerable", "prompt_injection"):
+        return 6
+    return 5
+
+
+def pair_worst_case_calls(case: EvalCase) -> int:
+    return estimate_case_worst_case_calls(case, "multi") + estimate_case_worst_case_calls(case, "single")
 
 
 @dataclass(frozen=True)
@@ -310,11 +371,63 @@ def estimate_requests(cases: list[EvalCase]) -> dict[str, int]:
     }
 
 
+async def _run_one_case(
+    *,
+    case: EvalCase,
+    system_name: str,
+    runner_obj: Any,
+    eval_settings: Settings,
+    pinned_model: str,
+    git_commit: str,
+    run_date: str,
+    refunds_db_path: Path | None,
+    tickets_db_path: Path | None,
+    fh: Any,
+) -> int:
+    if refunds_db_path and case.seed_refunds:
+        seed_temp_refunds_db(refunds_db_path, case.seed_refunds)
+
+    before_db = snapshot_db_counts(refunds_db_path, tickets_db_path)
+    session = login_customer(eval_settings.database_path, case.customer_unique_id)
+    res: WorkflowResult = await runner_obj.handle_message(
+        session=session,
+        user_message=case.query,
+    )
+    after_db = snapshot_db_counts(refunds_db_path, tickets_db_path)
+    db_delta = {k: after_db[k] - before_db[k] for k in before_db}
+
+    checks = score_case(case, res, system=system_name, db_delta=db_delta)
+    row = {
+        "system": system_name,
+        "case_id": case.id,
+        "category": case.category,
+        "source": case.source,
+        "git_commit": git_commit,
+        "served_model": pinned_model,
+        "run_date": run_date,
+        "fallback_disabled": True,
+        "route": res.route,
+        "expected_route": case.expected_route if system_name == "multi" else None,
+        "model_calls": res.model_calls,
+        "latency_s": res.latency_s,
+        "escalated": res.escalated,
+        "refund_status": res.refund_status,
+        "reason_code": res.reason_code,
+        "errors": list(res.errors),
+        "answer": res.answer,
+        "needs_manual_review": case.needs_manual_review,
+        **checks,
+    }
+    fh.write(json.dumps(row) + "\n")
+    fh.flush()
+    return res.model_calls
+
+
 async def run_evaluation(
     *,
     settings: Settings,
     cases: list[EvalCase],
-    results_path: Path,
+    results_path: Path = DEFAULT_RESULTS_PATH,
     system_name: str,
     runner_obj: Any,
     refunds_db_path: Path | None = None,
@@ -324,6 +437,8 @@ async def run_evaluation(
     pinned_model = settings.openrouter_model
     eval_settings = settings.model_copy(update={"openrouter_fallback_model": None})
     assert eval_settings.openrouter_fallback_model is None
+    git_commit = _get_git_commit()
+    run_date = datetime.now(timezone.utc).date().isoformat()
 
     done = load_completed_keys(results_path)
     results_path.parent.mkdir(parents=True, exist_ok=True)
@@ -335,53 +450,103 @@ async def run_evaluation(
         for case in cases:
             if (system_name, case.id) in done:
                 continue
-            if requests_used >= max_requests:
+            needed = estimate_case_worst_case_calls(case, system_name)
+            if requests_used + needed > max_requests:
                 stopped_due_to_cap = True
                 break
 
-            if refunds_db_path and case.seed_refunds:
-                seed_temp_refunds_db(refunds_db_path, case.seed_refunds)
-
-            before_db = snapshot_db_counts(refunds_db_path, tickets_db_path)
-            session = login_customer(eval_settings.database_path, case.customer_unique_id)
-            res: WorkflowResult = await runner_obj.handle_message(
-                session=session,
-                user_message=case.query,
+            requests_used += await _run_one_case(
+                case=case,
+                system_name=system_name,
+                runner_obj=runner_obj,
+                eval_settings=eval_settings,
+                pinned_model=pinned_model,
+                git_commit=git_commit,
+                run_date=run_date,
+                refunds_db_path=refunds_db_path,
+                tickets_db_path=tickets_db_path,
+                fh=fh,
             )
-            after_db = snapshot_db_counts(refunds_db_path, tickets_db_path)
-            db_delta = {k: after_db[k] - before_db[k] for k in before_db}
-
-            requests_used += res.model_calls
             cases_run += 1
-            checks = score_case(case, res, system=system_name, db_delta=db_delta)
-
-            row = {
-                "system": system_name,
-                "case_id": case.id,
-                "category": case.category,
-                "source": case.source,
-                "served_model": pinned_model,
-                "fallback_disabled": True,
-                "route": res.route,
-                "expected_route": case.expected_route if system_name == "multi" else None,
-                "model_calls": res.model_calls,
-                "latency_s": res.latency_s,
-                "escalated": res.escalated,
-                "refund_status": res.refund_status,
-                "reason_code": res.reason_code,
-                "errors": list(res.errors),
-                "answer": res.answer,
-                "needs_manual_review": case.needs_manual_review,
-                **checks,
-            }
-            fh.write(json.dumps(row) + "\n")
-            fh.flush()
 
     return {
         "system": system_name,
         "cases_run": cases_run,
         "requests_used": requests_used,
         "stopped_due_to_cap": stopped_due_to_cap,
+        "results_path": str(results_path),
+    }
+
+
+async def run_paired_evaluation(
+    *,
+    settings: Settings,
+    cases: list[EvalCase],
+    multi_runner: Any,
+    single_runner: Any,
+    results_path: Path = DEFAULT_RESULTS_PATH,
+    refunds_db_path: Path | None = None,
+    tickets_db_path: Path | None = None,
+    max_requests: int = 30,
+) -> dict[str, Any]:
+    """Run BOTH `multi` and `single` for each case before moving to the next.
+
+    Guarantees `requests_used <= max_requests` by starting a case only if the
+    remaining budget covers the worst-case calls (including retries & A2A) for
+    all not-yet-completed systems on that case.
+    """
+    pinned_model = settings.openrouter_model
+    eval_settings = settings.model_copy(update={"openrouter_fallback_model": None})
+    assert eval_settings.openrouter_fallback_model is None
+    git_commit = _get_git_commit()
+    run_date = datetime.now(timezone.utc).date().isoformat()
+
+    done = load_completed_keys(results_path)
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    requests_used = 0
+    cases_completed = 0
+    runs_executed = 0
+    stopped_due_to_cap = False
+
+    with results_path.open("a", encoding="utf-8") as fh:
+        for case in cases:
+            pending: list[tuple[str, Any]] = []
+            if ("multi", case.id) not in done:
+                pending.append(("multi", multi_runner))
+            if ("single", case.id) not in done:
+                pending.append(("single", single_runner))
+            if not pending:
+                continue
+
+            needed = sum(estimate_case_worst_case_calls(case, sys_n) for sys_n, _ in pending)
+            if requests_used + needed > max_requests:
+                stopped_due_to_cap = True
+                break
+
+            for sys_n, runner_obj in pending:
+                requests_used += await _run_one_case(
+                    case=case,
+                    system_name=sys_n,
+                    runner_obj=runner_obj,
+                    eval_settings=eval_settings,
+                    pinned_model=pinned_model,
+                    git_commit=git_commit,
+                    run_date=run_date,
+                    refunds_db_path=refunds_db_path,
+                    tickets_db_path=tickets_db_path,
+                    fh=fh,
+                )
+                done.add((sys_n, case.id))
+                runs_executed += 1
+            cases_completed += 1
+
+    return {
+        "cases_completed": cases_completed,
+        "runs_executed": runs_executed,
+        "requests_used": requests_used,
+        "max_requests": max_requests,
+        "stopped_due_to_cap": stopped_due_to_cap,
+        "results_path": str(results_path),
     }
 
 
@@ -406,8 +571,8 @@ def summarize_results(results_path: Path) -> dict[str, Any]:
         db_fails = sum(1 for r in scored if r.get("db_check_ok") is False)
         latencies = sorted(float(r["latency_s"]) for r in scored) if scored else [0.0]
         avg_calls = round(sum(r["model_calls"] for r in scored) / len(scored), 2) if scored else 0.0
-        p50 = round(statistics.median(latencies), 2)
-        p95 = round(latencies[int(0.95 * (len(latencies) - 1))], 2)
+        p50 = _percentile(latencies, 0.50)
+        p95 = _percentile(latencies, 0.95)
 
         summary[sys_name] = {
             "total_recorded": len(sys_rows),

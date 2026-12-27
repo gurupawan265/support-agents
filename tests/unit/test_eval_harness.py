@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 import sqlite3
 from collections import Counter
 from pathlib import Path
@@ -16,9 +17,14 @@ from support_system.db.loader import build_store_db
 from support_system.db.refunds_db import init_refunds_db
 from support_system.eval.harness import (
     DEFAULT_CASES_PATH,
+    DEFAULT_RESULTS_PATH,
+    _percentile,
+    estimate_case_worst_case_calls,
     estimate_requests,
     load_eval_cases,
+    pair_worst_case_calls,
     run_evaluation,
+    run_paired_evaluation,
     score_case,
     seed_temp_refunds_db,
     summarize_results,
@@ -286,6 +292,8 @@ def test_harness_resumes_and_enforces_cap(tmp_path: Path) -> None:
             )
 
     runner = _FakeRunner()
+    # Worst-case budget for each policy case on multi is 7.
+    # Case 1: 0+7<=10 (runs, uses 2); Case 2: 2+7<=10 (runs, uses 2 -> 4); Case 3: 4+7>10 (stops).
     r1 = asyncio.run(
         run_evaluation(
             settings=settings,
@@ -293,7 +301,7 @@ def test_harness_resumes_and_enforces_cap(tmp_path: Path) -> None:
             results_path=results_path,
             system_name="multi",
             runner_obj=runner,
-            max_requests=4,
+            max_requests=10,
         )
     )
     assert r1["cases_run"] == 2
@@ -306,7 +314,128 @@ def test_harness_resumes_and_enforces_cap(tmp_path: Path) -> None:
             results_path=results_path,
             system_name="multi",
             runner_obj=runner,
-            max_requests=10,
+            max_requests=20,
         )
     )
     assert r2["cases_run"] == 2
+
+
+def test_paired_evaluation_order_budget_metadata_and_resume(tmp_path: Path) -> None:
+    settings, _ = _setup_store(tmp_path)
+    cases = {c.id: c for c in load_eval_cases(DEFAULT_CASES_PATH)}
+    subset = [cases["P02"], cases["O02"]]
+    results_path = tmp_path / "eval" / "results" / "pilot.jsonl"
+    assert DEFAULT_RESULTS_PATH.parts[:2] == ("eval", "results")
+
+    order: list[str] = []
+
+    class _OrderedRunner:
+        def __init__(self, label: str, calls: int) -> None:
+            self.label = label
+            self.calls = calls
+
+        async def handle_message(self, *, session: Any, user_message: str) -> WorkflowResult:
+            order.append(self.label)
+            return WorkflowResult(
+                route="policy" if self.label == "multi" else "single_baseline",
+                answer="health_beauty perfumery food_drink watches_gifts",
+                model_calls=self.calls,
+                latency_s=1.5,
+            )
+
+    # One pair (P02) needs multi(7) + single(5) = 12 worst-case calls.
+    # max_requests=15 must run P02 on BOTH systems and STOP before O02 (never exceed cap).
+    assert pair_worst_case_calls(subset[0]) == 12
+    r1 = asyncio.run(
+        run_paired_evaluation(
+            settings=settings,
+            cases=subset,
+            multi_runner=_OrderedRunner("multi", 6),
+            single_runner=_OrderedRunner("single", 5),
+            results_path=results_path,
+            max_requests=15,
+        )
+    )
+    assert order == ["multi", "single"]
+    assert r1["cases_completed"] == 1
+    assert r1["requests_used"] == 11
+    assert r1["requests_used"] <= r1["max_requests"]
+    assert r1["stopped_due_to_cap"] is True
+
+    rows = [json.loads(l) for l in results_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(rows) == 2
+    assert [r["system"] for r in rows] == ["multi", "single"]
+    for row in rows:
+        assert row["git_commit"]
+        assert row["served_model"] == settings.openrouter_model
+        assert row["run_date"]
+
+    # Resume runs the remaining case (O02) on both systems.
+    r2 = asyncio.run(
+        run_paired_evaluation(
+            settings=settings,
+            cases=subset,
+            multi_runner=_OrderedRunner("multi", 4),
+            single_runner=_OrderedRunner("single", 2),
+            results_path=results_path,
+            max_requests=20,
+        )
+    )
+    assert r2["cases_completed"] == 1
+    assert r2["runs_executed"] == 2
+    assert order == ["multi", "single", "multi", "single"]
+    assert estimate_case_worst_case_calls(cases["R01"], "multi") == 4
+
+
+def test_percentile_linear_interpolation_and_baseline_a2a_count(tmp_path: Path) -> None:
+    # Real 6-case single-agent pilot latencies.
+    lats = [3.947, 4.725, 4.786, 8.305, 27.178, 28.953]
+    assert _percentile(lats, 0.50) == 6.55
+    assert _percentile(lats, 0.95) == 28.51
+    assert _percentile([10.0], 0.95) == 10.0
+
+    results_path = tmp_path / "p95.jsonl"
+    rows = [
+        {
+            "system": "single",
+            "case_id": f"C{i}",
+            "status": "pass",
+            "route_ok": None,
+            "forbidden_facts_ok": True,
+            "db_check_ok": True,
+            "latency_s": v,
+            "model_calls": 2,
+            "needs_manual_review": False,
+        }
+        for i, v in enumerate(lats)
+    ]
+    results_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    summary = summarize_results(results_path)
+    assert summary["single"]["latency_p50_s"] == 6.55
+    assert summary["single"]["latency_p95_s"] == 28.51
+
+    # Verify baseline counts A2A server summary calls.
+    settings, refunds_db = _setup_store(tmp_path)
+
+    class _FakeEscClient:
+        async def escalate(self, **kwargs: Any) -> Any:
+            return type("Esc", (), {"ok": True, "ticket_id": "TKT-1", "status": "open", "model_calls": 1})()
+
+    async def _call_esc_runner(agent: Any, prompt: str) -> str:
+        esc_tool = [t for t in agent.tools if getattr(t, "__name__", "") == "escalate_to_human"][0]
+        return await esc_tool("ESC-01", "Need help")
+
+    baseline = SingleAgentBaseline(
+        settings=settings,
+        refunds_db_path=refunds_db,
+        escalation_client=_FakeEscClient(),
+        agent_runner=_call_esc_runner,
+    )
+    res = asyncio.run(
+        baseline.handle_message(
+            session=type("Sess", (), {"customer_unique_id": "c8460e4251689ba205045f3ea17884a1"})(),
+            user_message="I need a human",
+        )
+    )
+    assert res.escalated is True
+    assert res.model_calls == 2  # 1 baseline call + 1 A2A summary call
