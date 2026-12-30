@@ -1,3 +1,4 @@
+
 # Manual Review Verdicts — Phase 4 Evaluation (`main` @ `2e6744b`)
 
 - **Model / Provider:** `groq/openai/gpt-oss-120b` (`fallback_disabled: true`)

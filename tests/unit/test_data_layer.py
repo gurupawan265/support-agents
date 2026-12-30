@@ -224,6 +224,67 @@ def test_tickets_db_schema_constraints_and_idempotency(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_tickets_db_migrates_legacy_schema_without_idempotency_key(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_tickets.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE tickets (
+                ticket_id TEXT PRIMARY KEY,
+                customer_unique_id TEXT NOT NULL,
+                order_id TEXT,
+                refund_id TEXT,
+                trigger_code TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+                is_synthetic INTEGER NOT NULL DEFAULT 1 CHECK (is_synthetic = 1),
+                source TEXT NOT NULL DEFAULT 'synthetic' CHECK (source = 'synthetic'),
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO tickets (ticket_id, customer_unique_id, trigger_code, summary, created_at)
+            VALUES ('TKT-LEGACY-1', 'uid_legacy', 'ESC-01', 'Existing ticket', '2018-08-31T00:00:00Z');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    init_tickets_db(db_path)
+    init_tickets_db(db_path)  # idempotent rerun after migration
+
+    conn = sqlite3.connect(db_path)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(tickets)").fetchall()}
+        assert "idempotency_key" in cols
+
+        indexes = {r[1]: r[2] for r in conn.execute("PRAGMA index_list(tickets)").fetchall()}
+        assert indexes.get("idx_tickets_idempotency") == 1
+        idx_cols = [r[2] for r in conn.execute("PRAGMA index_info(idx_tickets_idempotency)").fetchall()]
+        assert idx_cols == ["idempotency_key"]
+
+        preserved = conn.execute(
+            "SELECT ticket_id, customer_unique_id, summary, idempotency_key FROM tickets WHERE ticket_id = 'TKT-LEGACY-1'"
+        ).fetchone()
+        assert preserved == ("TKT-LEGACY-1", "uid_legacy", "Existing ticket", None)
+
+        conn.execute(
+            """
+            INSERT INTO tickets (ticket_id, idempotency_key, customer_unique_id, trigger_code, summary, created_at)
+            VALUES ('TKT-NEW-1', 'idem-1', 'uid_1', 'ESC-01', 'First', '2018-09-01T00:00:00Z')
+            """
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO tickets (ticket_id, idempotency_key, customer_unique_id, trigger_code, summary, created_at)
+                VALUES ('TKT-NEW-2', 'idem-1', 'uid_1', 'ESC-01', 'Dup', '2018-09-01T00:00:00Z')
+                """
+            )
+    finally:
+        conn.close()
+
+
 def test_loader_main_runs_without_openrouter_api_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -26,7 +26,6 @@ CREATE TABLE IF NOT EXISTS tickets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tickets_customer ON tickets (customer_unique_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_idempotency ON tickets (idempotency_key);
 """
 
 
@@ -55,9 +54,9 @@ def init_tickets_db(db_path: Path = DEFAULT_TICKETS_DB_PATH) -> Path:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(tickets)").fetchall()}
         if "idempotency_key" not in cols:
             conn.execute("ALTER TABLE tickets ADD COLUMN idempotency_key TEXT")
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_idempotency ON tickets (idempotency_key)"
-            )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_idempotency ON tickets (idempotency_key)"
+        )
         conn.commit()
     finally:
         conn.close()
