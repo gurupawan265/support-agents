@@ -251,7 +251,8 @@ def test_approver_approve_without_freight(tmp_path: Path) -> None:
 
     cust_after = client.get("/customer")
     assert "Approved (item price only, shipping excluded)" in cust_after.text
-    assert "₹1,600.00" in cust_after.text
+    assert "₹1,600" in cust_after.text
+    assert "₹1,600.00" not in cust_after.text
 
 
 def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
@@ -269,8 +270,9 @@ def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
         },
     )
     assert prev.status_code == 200
-    assert "R$0.00" in prev.text
-    assert "₹1,600.00" in prev.text
+    assert "Original BRL: R$100 item · R$0 shipping" in prev.text
+    assert "₹1,600" in prev.text
+    assert "₹1,600.00" not in prev.text
     assert "excluded" in prev.text.lower()
     assert "damaged" in prev.text.lower()
 
@@ -278,18 +280,31 @@ def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
     conf = client.post("/customer/refund/confirm", data={"preview_id": preview_id, "csrf_token": csrf})
     assert conf.status_code == 200
     assert "Approved" in conf.text
-    assert "₹1,600.00" in conf.text
-    assert "Refund approved: ₹1,600.00 for item 1 of order ord_a1" in conf.text
+    assert "₹1,600" in conf.text
+    assert "Refund approved: ₹1,600 for item 1 of order ord_a1" in conf.text
     assert "(demo, no real money)" in conf.text
 
 
 def test_ui_duplicate_chat_turn_id_safe_markdown_tabs_and_plain_reasons(tmp_path: Path) -> None:
-    from support_system.ui.templates import format_safe_markdown, human_reason
+    from support_system.ui.templates import format_inr_indian, format_safe_markdown, human_reason
 
-    # Safe markdown renders **bold** and `code` while escaping raw HTML.
-    rendered = str(format_safe_markdown("Use **Confirm** for `ord_1` <script>alert(1)</script>"))
+    # Indian rupee grouping with no trailing .00.
+    assert format_inr_indian("107664") == "₹1,07,664"
+    assert format_inr_indian("2720.00") == "₹2,720"
+    assert format_inr_indian("2720.50") == "₹2,720.50"
+    assert format_inr_indian("12345678.00") == "₹1,23,45,678"
+
+    # Safe markdown renders **bold**, `code`, Indian INR, and shortens 32-char hex IDs with hover.
+    full_id = "8e8f8ef29c78c7b9c98cac70dd331ce2"
+    rendered = str(
+        format_safe_markdown(
+            f"Use **Confirm** for `{full_id}` ₹107,664.00 <script>alert(1)</script>"
+        )
+    )
     assert "<strong>Confirm</strong>" in rendered
-    assert "<code>ord_1</code>" in rendered
+    assert f'title="{full_id}">#8E8F8EF2…</span>' in rendered
+    assert f">{full_id}<" not in rendered
+    assert "₹1,07,664" in rendered
     assert "<script>alert(1)</script>" not in rendered
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
 
@@ -304,10 +319,11 @@ def test_ui_duplicate_chat_turn_id_safe_markdown_tabs_and_plain_reasons(tmp_path
     assert turn_m
     turn_id = turn_m.group(1)
 
-    # Tabs, short order label, disabled-on-submit button, and footer present.
+    # Tabs, order-first label, grouped product label, disabled-on-submit button, and footer present.
     assert "Request refund" in home.text
     assert "My refunds" in home.text
-    assert "Order ord_a1… · Housewares · R$100 · delivered 15 Aug" in home.text
+    assert "Order #ORD_A1 · 5 Aug 2018 · Delivered" in home.text
+    assert "Housewares · ₹1,600 each · 1 unit" in home.text
     assert "btn.disabled = true" in home.text
     assert "<footer>" in home.text
 
@@ -318,3 +334,138 @@ def test_ui_duplicate_chat_turn_id_safe_markdown_tabs_and_plain_reasons(tmp_path
     assert r2.text.count("What is the policy?") == 1
     assert r2.text.count('class="bubble bubble-user"') == 1
     assert r2.text.count('class="bubble bubble-bot"') == 1
+
+
+def test_ui_refund_grouping_unit_states_and_real_order_item_id(tmp_path: Path) -> None:
+    import json
+    from decimal import Decimal
+    from support_system.ui.customer_app import build_order_groups
+
+    oid = "8e8f8ef29c78c7b9c98cac70dd331ce2"
+    raw = tmp_path / "raw_grp"
+    raw.mkdir()
+    _write_csv(
+        raw / "olist_customers_dataset.csv",
+        ["customer_id", "customer_unique_id", "customer_zip_code_prefix", "customer_city", "customer_state"],
+        [["c1", "uid_grp", "01001", "sp", "SP"]],
+    )
+    _write_csv(
+        raw / "olist_orders_dataset.csv",
+        ["order_id", "customer_id", "order_status", "order_purchase_timestamp", "order_approved_at", "order_delivered_carrier_date", "order_delivered_customer_date", "order_estimated_delivery_date"],
+        [
+            [oid, "c1", "delivered", "2018-08-08 10:00:00", "2018-08-08", "2018-08-10", "2018-08-21 15:00:00", "2018-08-25"],
+        ],
+    )
+    _write_csv(
+        raw / "olist_order_items_dataset.csv",
+        ["order_id", "order_item_id", "product_id", "seller_id", "shipping_limit_date", "price", "freight_value"],
+        [
+            # 3 identical telephony items (170 BRL * 16 = ₹2,720 each)
+            [oid, 1, "p_tel", "s1", "2018-08-12", "170.00", "30.44"],
+            [oid, 2, "p_tel", "s1", "2018-08-12", "170.00", "30.44"],
+            [oid, 3, "p_tel", "s1", "2018-08-12", "170.00", "30.44"],
+            # Same product, different freight -> separate group
+            [oid, 4, "p_tel", "s1", "2018-08-12", "170.00", "10.00"],
+        ],
+    )
+    _write_csv(raw / "olist_order_payments_dataset.csv", ["order_id", "payment_sequential", "payment_type", "payment_installments", "payment_value"], [])
+    _write_csv(raw / "olist_order_reviews_dataset.csv", ["review_id", "order_id", "review_score", "review_comment_title", "review_comment_message", "review_creation_date", "review_answer_timestamp"], [])
+    _write_csv(
+        raw / "olist_products_dataset.csv",
+        ["product_id", "product_category_name", "product_name_lenght", "product_description_lenght", "product_photos_qty", "product_weight_g", "product_length_cm", "product_height_cm", "product_width_cm"],
+        [["p_tel", "telefonia", 10, 50, 1, 200, 10, 10, 10]],
+    )
+    _write_csv(raw / "olist_sellers_dataset.csv", ["seller_id", "seller_zip_code_prefix", "seller_city", "seller_state"], [["s1", "01001", "sp", "SP"]])
+    _write_csv(raw / "product_category_name_translation.csv", ["product_category_name", "product_category_name_english"], [["telefonia", "telephony"]])
+
+    # Pure grouping helper test (approved, pending, unused).
+    groups = build_order_groups(
+        [
+            {"order_id": oid, "order_item_id": 1, "product_id": "p_tel", "order_status": "delivered", "purchase_date": "2018-08-08", "price": "170.00", "freight_value": "30.44", "category_en": "telephony"},
+            {"order_id": oid, "order_item_id": 2, "product_id": "p_tel", "order_status": "delivered", "purchase_date": "2018-08-08", "price": "170.00", "freight_value": "30.44", "category_en": "telephony"},
+            {"order_id": oid, "order_item_id": 3, "product_id": "p_tel", "order_status": "delivered", "purchase_date": "2018-08-08", "price": "170.00", "freight_value": "30.44", "category_en": "telephony"},
+            {"order_id": oid, "order_item_id": 4, "product_id": "p_tel", "order_status": "delivered", "purchase_date": "2018-08-08", "price": "170.00", "freight_value": "10.00", "category_en": "telephony"},
+        ],
+        [
+            {"order_id": oid, "order_item_id": 1, "status": "approved"},
+            {"order_id": oid, "order_item_id": 2, "status": "pending_approval"},
+        ],
+        Decimal("16.0"),
+    )
+    assert len(groups) == 1
+    assert groups[0]["label"] == "Order #8E8F8EF2 · 8 Aug 2018 · Delivered"
+    assert len(groups[0]["groups"]) == 2
+    g0 = groups[0]["groups"][0]
+    assert g0["label"] == "Telephony · ₹2,720 each · 3 units"
+    assert [(u["order_item_id"], u["badge"], u["disabled"], u["default_checked"]) for u in g0["units"]] == [
+        (1, "Refunded", True, False),
+        (2, "Pending", True, False),
+        (3, None, False, True),
+    ]
+    assert groups[0]["groups"][1]["label"] == "Telephony · ₹2,720 each · 1 unit"
+
+    # Full UI flow: submit real order_item_id=3 from the grouped picker, verify unit 3 becomes Refunded & disabled.
+    store_db = tmp_path / "store_grp.sqlite"
+    refunds_db = tmp_path / "refunds_grp.sqlite"
+    build_store_db(raw, store_db)
+    init_refunds_db(refunds_db)
+    settings = load_settings(
+        {
+            "OPENROUTER_API_KEY": "sk-or-v1-mock",
+            "DATABASE_PATH": str(store_db),
+            "DEMO_TODAY": "2018-09-01",
+            "BRL_TO_INR_RATE": "16.0",
+            "REFUND_APPROVAL_THRESHOLD_INR": "5000",
+            "UI_MOCK_MODE": "true",
+        },
+        env_file=None,
+    )
+    class _FakeEsc:
+        async def escalate(self, **kwargs: Any) -> EscalationResult:
+            return EscalationResult(ok=True, ticket_id="TKT-1", status="open")
+    wf = SupportWorkflow(
+        settings=settings,
+        refunds_db_path=refunds_db,
+        escalation_client=_FakeEsc(),
+        agent_runner=make_mock_agent_runner(),
+        model_factory=lambda *_: "mock-model",
+    )
+    app = create_ui_app(
+        settings=settings,
+        refunds_db_path=refunds_db,
+        workflow=wf,
+        approver_username="admin",
+        approver_password_hash=hash_password("secret-pass"),
+        mock_mode=True,
+    )
+    client = TestClient(app)
+    home = client.post("/customer/login", data={"customer_unique_id": "uid_grp"})
+    csrf = _extract_csrf(home.text)
+    assert "Order #8E8F8EF2 · 8 Aug 2018 · Delivered" in home.text
+    assert "Telephony · ₹2,720 each · 3 units" in home.text
+    # Full 32-char ID is never shown as visible text (only inside title/value/JSON attributes).
+    assert f">{oid}<" not in home.text
+
+    # Pick unit 3 (real order_item_id=3) and confirm.
+    prev = client.post(
+        "/customer/refund/preview",
+        data={"order_item_key": f"{oid}|3", "is_damaged": "0", "claim_freight": "0", "csrf_token": csrf},
+    )
+    assert prev.status_code == 200
+    assert "Item 3" in prev.text
+    assert "₹2,720" in prev.text
+    assert "Original BRL: R$170 item · R$0 shipping" in prev.text
+    preview_id = re.search(r'name="preview_id"\s+value="([^"]+)"', prev.text).group(1)  # type: ignore[union-attr]
+    conf = client.post("/customer/refund/confirm", data={"preview_id": preview_id, "csrf_token": csrf})
+    assert conf.status_code == 200
+    assert "Item 3" in conf.text
+
+    # After refresh, embedded orders-data JSON marks order_item_id=3 as Refunded & disabled.
+    after = client.get("/customer")
+    m = re.search(r'<script type="application/json" id="orders-data">(.*?)</script>', after.text, re.DOTALL)
+    assert m
+    parsed = json.loads(m.group(1))
+    u3 = next(u for u in parsed[0]["groups"][0]["units"] if u["order_item_id"] == 3)
+    assert u3["badge"] == "Refunded"
+    assert u3["disabled"] is True
+    assert 'data-status="approved"' in after.text

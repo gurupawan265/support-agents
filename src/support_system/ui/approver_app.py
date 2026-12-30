@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from support_system.rules.refund_rules import ConflictError, apply_approver_decision
 from support_system.ui.security import ApproverUIState, UISessionStore, verify_csrf, verify_password
-from support_system.ui.templates import human_reason, render
+from support_system.ui.templates import format_short_id, human_reason, render
 
 APPROVER_COOKIE = "approver_session"
 
@@ -140,7 +140,7 @@ def build_approver_router(
             )
             return _render_dashboard(
                 state,
-                banner=f"Updated {rec.refund_id}: {human_reason(rec.status)}.",
+                banner=f"Updated {format_short_id(rec.refund_id)}: {human_reason(rec.status)}.",
             )
         except ConflictError as exc:
             return _render_dashboard(state, error=str(exc), status_code=409)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import re
 
 from jinja2 import DictLoader, Environment, select_autoescape
@@ -30,13 +31,66 @@ _HUMAN_REASONS: dict[str, str] = {
 
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+_HEX32_RE = re.compile(r"\b([0-9a-fA-F]{32})\b")
+_INR_TEXT_RE = re.compile(r"₹([0-9][0-9,]*(?:\.[0-9]{1,2})?)")
+
+
+def _indian_group(int_str: str) -> str:
+    """Group digits using the Indian numbering system (1234567 -> 12,34,567)."""
+    if len(int_str) <= 3:
+        return int_str
+    last3 = int_str[-3:]
+    rest = int_str[:-3]
+    groups: list[str] = []
+    while len(rest) > 2:
+        groups.append(rest[-2:])
+        rest = rest[:-2]
+    if rest:
+        groups.append(rest)
+    groups.reverse()
+    return ",".join(groups) + "," + last3
+
+
+def format_inr_indian(val: object) -> str:
+    """Format an INR amount with Indian grouping and no trailing `.00`."""
+    try:
+        raw = str(val).replace(",", "").strip()
+        dec = Decimal(raw).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return str(val)
+    sign = "-" if dec < 0 else ""
+    abs_dec = abs(dec)
+    int_part, frac_part = f"{abs_dec:.2f}".split(".")
+    grouped = _indian_group(int_part)
+    if frac_part == "00":
+        return f"{sign}₹{grouped}"
+    return f"{sign}₹{grouped}.{frac_part}"
+
+
+def format_brl_compact(val: object) -> str:
+    try:
+        dec = Decimal(str(val)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return str(val)
+    int_part, frac_part = f"{dec:.2f}".split(".")
+    if frac_part == "00":
+        return f"R${int_part}"
+    return f"R${int_part}.{frac_part}"
+
+
+def format_short_id(raw_id: object) -> str:
+    s = str(raw_id or "").strip()
+    if len(s) <= 8:
+        return f"#{s.upper()}"
+    return f"#{s[:8].upper()}…"
 
 
 def _fmt_inr_filter(val: object) -> str:
-    try:
-        return f"₹{float(val):,.2f}"  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return str(val)
+    return format_inr_indian(val)
+
+
+def _fmt_short_id_filter(val: object) -> str:
+    return format_short_id(val)
 
 
 def _fmt_demo_date_filter(iso_date: str | None) -> str:
@@ -67,11 +121,16 @@ def human_reason(code: str | None) -> str:
 
 
 def format_safe_markdown(text: str | None) -> Markup:
-    """Safely render `**bold**` and `` `code` `` while escaping ALL raw HTML against XSS."""
+    """Safely render `**bold**`, `` `code` ``, short 32-char IDs with hover, and Indian INR format."""
     if not text:
         return Markup("")
     # Escape ALL HTML first so raw tags like <script> remain inert text forever.
     safe = str(escape(text))
+    safe = _INR_TEXT_RE.sub(lambda m: format_inr_indian(m.group(1)), safe)
+    safe = _HEX32_RE.sub(
+        lambda m: f'<span class="short-id" title="{m.group(1)}">#{m.group(1)[:8].upper()}…</span>',
+        safe,
+    )
     safe = _INLINE_CODE_RE.sub(r"<code>\1</code>", safe)
     safe = _BOLD_RE.sub(r"<strong>\1</strong>", safe)
     return Markup(safe)
@@ -240,6 +299,42 @@ _BASE_STYLE = """
   }
   .preview-row span.lbl { color: var(--muted); }
   .preview-note { font-size: 12.5px; color: #92400e; background: #fef3c7; padding: 6px 10px; border-radius: 6px; margin-top: 8px; }
+  .preview-sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+  .short-id {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 0.92em;
+    border-bottom: 1px dotted #94a3b8;
+    cursor: help;
+  }
+  .picker-step { margin-bottom: 12px; }
+  .picker-label { display: block; font-size: 12.5px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }
+  .unit-list { display: flex; flex-wrap: wrap; gap: 8px; }
+  .unit-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 13px;
+    background: #fff;
+    cursor: pointer;
+  }
+  .unit-chip.disabled {
+    background: #f1f5f9;
+    color: var(--muted);
+    cursor: not-allowed;
+    border-color: #e2e8f0;
+  }
+  .unit-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+  }
+  .unit-badge-refunded { background: var(--ok-bg); color: var(--ok-text); }
+  .unit-badge-pending { background: var(--pend-bg); color: var(--pend-text); }
+  .unit-badge-rejected { background: var(--err-bg); color: var(--err-text); }
   table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   th, td { border-bottom: 1px solid var(--border); padding: 10px 8px; text-align: left; vertical-align: top; }
   th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); }
@@ -295,6 +390,69 @@ _TAB_AND_GUARD_JS = """
       p.classList.toggle('active', p.id === 'tab-' + name);
     });
   }
+  function renderProductOptions() {
+    var dataEl = document.getElementById('orders-data');
+    var orderSel = document.getElementById('order-select');
+    var prodSel = document.getElementById('product-select');
+    if (!dataEl || !orderSel || !prodSel) return;
+    var orders = JSON.parse(dataEl.textContent || '[]');
+    var order = orders.find(function (o) { return o.order_id === orderSel.value; });
+    prodSel.innerHTML = '';
+    if (!order || !order.groups.length) return;
+    order.groups.forEach(function (g, idx) {
+      var opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = g.label;
+      prodSel.appendChild(opt);
+    });
+    renderUnitOptions();
+  }
+  function renderUnitOptions() {
+    var dataEl = document.getElementById('orders-data');
+    var orderSel = document.getElementById('order-select');
+    var prodSel = document.getElementById('product-select');
+    var unitBox = document.getElementById('unit-options');
+    var submitBtn = document.getElementById('preview-submit-btn');
+    if (!dataEl || !orderSel || !prodSel || !unitBox) return;
+    var orders = JSON.parse(dataEl.textContent || '[]');
+    var order = orders.find(function (o) { return o.order_id === orderSel.value; });
+    unitBox.innerHTML = '';
+    if (!order) return;
+    var group = order.groups[Number(prodSel.value || 0)];
+    if (!group) return;
+    var firstEnabled = null;
+    group.units.forEach(function (u) {
+      var lbl = document.createElement('label');
+      lbl.className = 'unit-chip' + (u.disabled ? ' disabled' : '');
+      var radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'order_item_key';
+      radio.value = u.order_item_key;
+      radio.required = true;
+      if (u.disabled) {
+        radio.disabled = true;
+      } else if (!firstEnabled) {
+        firstEnabled = radio;
+      }
+      lbl.appendChild(radio);
+      var txt = document.createElement('span');
+      txt.textContent = 'Unit ' + u.unit_num;
+      lbl.appendChild(txt);
+      if (u.badge) {
+        var b = document.createElement('span');
+        b.className = 'unit-badge unit-badge-' + u.badge.toLowerCase();
+        b.textContent = u.badge;
+        lbl.appendChild(b);
+      }
+      unitBox.appendChild(lbl);
+    });
+    if (firstEnabled) {
+      firstEnabled.checked = true;
+      if (submitBtn) submitBtn.disabled = false;
+    } else if (submitBtn) {
+      submitBtn.disabled = true;
+    }
+  }
   document.addEventListener('DOMContentLoaded', function () {
     var win = document.getElementById('chat-window');
     if (win) { win.scrollTop = win.scrollHeight; }
@@ -313,6 +471,13 @@ _TAB_AND_GUARD_JS = """
           btn.textContent = 'Sending...';
         }
       });
+    }
+    var orderSel = document.getElementById('order-select');
+    var prodSel = document.getElementById('product-select');
+    if (orderSel && prodSel) {
+      orderSel.addEventListener('change', renderProductOptions);
+      prodSel.addEventListener('change', renderUnitOptions);
+      renderProductOptions();
     }
   });
 </script>
@@ -339,7 +504,7 @@ _TEMPLATES = {
       <input type="text" name="customer_unique_id" placeholder="customer_unique_id" required style="flex:1; min-width:260px;">
       <button type="submit">Log in</button>
     </form>
-    <p class="meta" style="margin-top:14px; margin-bottom:0;">Demo customer ID: <code>c8460e4251689ba205045f3ea17884a1</code> · <a href="/approver">Approver login</a></p>
+    <p class="meta" style="margin-top:14px; margin-bottom:0;">Demo customer ID: <code class="short-id" title="c8460e4251689ba205045f3ea17884a1">#C8460E42…</code> <button type="button" class="secondary" style="padding:2px 8px; font-size:12px;" onclick="navigator.clipboard && navigator.clipboard.writeText('c8460e4251689ba205045f3ea17884a1'); document.querySelector('input[name=customer_unique_id]').value='c8460e4251689ba205045f3ea17884a1';">Use demo ID</button> · <a href="/approver">Approver login</a></p>
   </div>
   <footer>
     <span>Synthetic demo · Demo date {{ demo_today | fmt_demo_date }} · 1 BRL = ₹{{ fx_rate | fmt_fx }}</span>
@@ -358,7 +523,7 @@ _TEMPLATES = {
       {% if mock_mode %}<span class="pill pill-mock">MOCK MODEL MODE</span>{% endif %}
     </div>
     <div class="row">
-      <span class="meta" style="margin:0;">Account <code>{{ customer_unique_id[:8] }}…</code></span>
+      <span class="meta" style="margin:0;">Account <code class="short-id" title="{{ customer_unique_id }}">{{ customer_unique_id | fmt_short_id }}</code></span>
       <form method="post" action="/customer/logout" style="display:inline;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="secondary">Log out</button>
@@ -401,21 +566,44 @@ _TEMPLATES = {
   <div id="tab-refund" class="tab-panel {{ 'active' if active_tab == 'refund' else '' }}">
     <div class="card">
       <h2>Request refund</h2>
-      <p class="meta">Pick an item below to check eligibility instantly. Nothing is saved until you click Confirm.</p>
-      {% if order_items %}
+      <p class="meta">Choose an order, then a product and unit to check eligibility instantly. Nothing is saved until you click Confirm.</p>
+      {% if order_groups %}
+        <script type="application/json" id="orders-data">{{ order_groups | tojson }}</script>
         <form method="post" action="/customer/refund/preview">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <div style="margin-bottom:10px;">
-            <select name="order_item_key" required>
-              {% for item in order_items %}
-                <option value="{{ item.order_id }}|{{ item.order_item_id }}">{{ item.short_label }}</option>
+          <div class="picker-step">
+            <label class="picker-label" for="order-select">1. Order</label>
+            <select id="order-select" aria-label="Order">
+              {% for o in order_groups %}
+                <option value="{{ o.order_id }}">{{ o.label }}</option>
               {% endfor %}
             </select>
+          </div>
+          <div class="picker-step">
+            <label class="picker-label" for="product-select">2. Product</label>
+            <select id="product-select" aria-label="Product">
+              {% for g in order_groups[0].groups %}
+                <option value="{{ loop.index0 }}">{{ g.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="picker-step">
+            <span class="picker-label">3. Unit</span>
+            <div id="unit-options" class="unit-list">
+              {% set first_group = order_groups[0].groups[0] %}
+              {% for u in first_group.units %}
+                <label class="unit-chip {{ 'disabled' if u.disabled else '' }}">
+                  <input type="radio" name="order_item_key" value="{{ u.order_item_key }}" required{% if u.disabled %} disabled{% endif %}{% if u.default_checked %} checked{% endif %}>
+                  <span>Unit {{ u.unit_num }}</span>
+                  {% if u.badge %}<span class="unit-badge unit-badge-{{ u.badge|lower }}">{{ u.badge }}</span>{% endif %}
+                </label>
+              {% endfor %}
+            </div>
           </div>
           <div class="row">
             <label><input type="checkbox" name="is_damaged" value="1"> Item arrived damaged</label>
             <label><input type="checkbox" name="claim_freight" value="1"> Claim shipping refund (damaged items only)</label>
-            <button type="submit">Preview refund</button>
+            <button id="preview-submit-btn" type="submit">Preview refund</button>
           </div>
         </form>
       {% else %}
@@ -425,11 +613,12 @@ _TEMPLATES = {
       {% if preview_card %}
         <div class="preview-card" data-status="{{ preview_card.status }}">
           <h3>{{ preview_card.title }}</h3>
-          <div class="preview-row"><span class="lbl">Order</span><span>{{ preview_card.order_short }}</span></div>
+          <div class="preview-row"><span class="lbl">Order</span><span><span class="short-id" title="{{ preview_card.order_id }}">Order {{ preview_card.order_id | fmt_short_id }}</span> · Item {{ preview_card.order_item_id }}</span></div>
           {% if preview_card.show_amounts %}
-            <div class="preview-row"><span class="lbl">Item price</span><span>R${{ preview_card.price_brl }}</span></div>
-            <div class="preview-row"><span class="lbl">Shipping refund</span><span>R${{ preview_card.freight_brl }}</span></div>
+            <div class="preview-row"><span class="lbl">Item price</span><span>{{ preview_card.price_inr | fmt_inr }}</span></div>
+            <div class="preview-row"><span class="lbl">Shipping refund</span><span>{{ preview_card.freight_inr | fmt_inr }}</span></div>
             <div class="preview-row"><span class="lbl">Total</span><strong>{{ preview_card.total_inr | fmt_inr }}</strong></div>
+            <div class="preview-sub">Original BRL: {{ preview_card.price_brl_fmt }} item · {{ preview_card.freight_brl_fmt }} shipping</div>
           {% endif %}
           <div class="preview-row"><span class="lbl">Outcome</span><span>{{ preview_card.outcome_label }}</span></div>
           <p class="meta" style="margin:8px 0 0;">{{ preview_card.explanation }}</p>
@@ -461,7 +650,7 @@ _TEMPLATES = {
           <tbody>
             {% for r in refunds %}
             <tr data-status="{{ r.status }}">
-              <td>{{ r.order_id[:8] }}… · Item {{ r.order_item_id }}</td>
+              <td><span class="short-id" title="{{ r.order_id }}">{{ r.order_id | fmt_short_id }}</span> · Item {{ r.order_item_id }}</td>
               <td>
                 {% if r.status in ('approved', 'approved_without_freight') %}
                   <span class="pill pill-ok">{{ r.status | human_reason }}</span>
@@ -559,8 +748,8 @@ _TEMPLATES = {
         <tbody>
           {% for r in pending %}
           <tr data-refund-id="{{ r.refund_id }}">
-            <td><strong>{{ r.order_id[:8] }}…</strong> · Item {{ r.order_item_id }}<br><span class="meta">Account {{ r.customer_unique_id[:8] }}…</span></td>
-            <td>Item: R${{ r.requested_amount_brl }}<br>Shipping: R${{ r.requested_freight_brl }}<br><strong>Total: {{ r.requested_amount_inr | fmt_inr }}</strong></td>
+            <td><strong class="short-id" title="{{ r.order_id }}">{{ r.order_id | fmt_short_id }}</strong> · Item {{ r.order_item_id }}<br><span class="meta">Account <span class="short-id" title="{{ r.customer_unique_id }}">{{ r.customer_unique_id | fmt_short_id }}</span></span></td>
+            <td><strong>{{ r.requested_amount_inr | fmt_inr }}</strong></td>
             <td>{{ r.reason_code | human_reason }}{% if r.is_damaged %}<br><span class="meta">Item reported damaged</span>{% endif %}{% if r.claim_freight %}<br><span class="meta">Shipping refund requested</span>{% endif %}</td>
             <td>
               <form method="post" action="/approver/decision" style="margin-bottom:6px;">
@@ -607,6 +796,7 @@ ENV = Environment(
 ENV.filters["fmt_md"] = format_safe_markdown
 ENV.filters["human_reason"] = human_reason
 ENV.filters["fmt_inr"] = _fmt_inr_filter
+ENV.filters["fmt_short_id"] = _fmt_short_id_filter
 ENV.filters["fmt_demo_date"] = _fmt_demo_date_filter
 ENV.filters["fmt_fx"] = _fmt_fx_filter
 

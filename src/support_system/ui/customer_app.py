@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -15,40 +16,123 @@ from support_system.auth import CustomerAuthError, login_customer
 from support_system.config import Settings
 from support_system.rules.refund_rules import RefundPreview, create_refund_preview
 from support_system.ui.security import CustomerUIState, UISessionStore, verify_csrf
-from support_system.ui.templates import human_reason, render
+from support_system.ui.templates import (
+    format_brl_compact,
+    format_inr_indian,
+    format_short_id,
+    human_reason,
+    render,
+)
 
 CUSTOMER_COOKIE = "customer_session"
 
 
-def _fmt_short_date(iso_date: str | None) -> str:
+def _fmt_order_date(iso_date: str | None) -> str:
     if not iso_date:
-        return "not delivered"
+        return "unknown date"
     try:
         d = date.fromisoformat(iso_date[:10])
-        return d.strftime("%d %b").lstrip("0")
+        return d.strftime("%d %b %Y").lstrip("0")
     except ValueError:
         return iso_date[:10]
 
 
-def _fmt_brl_short(val: Any) -> str:
-    try:
-        num = float(val)
-        return f"{int(num)}" if num.is_integer() else f"{num:.2f}"
-    except (TypeError, ValueError):
-        return str(val)
+def _order_label(order_id: str, purchase_date: str | None, order_status: str | None) -> str:
+    status = str(order_status or "").replace("_", " ").capitalize() or "Unknown"
+    return f"Order {format_short_id(order_id).rstrip('…')} · {_fmt_order_date(purchase_date)} · {status}"
 
 
-def _short_order_label(item: dict[str, Any]) -> str:
-    short_id = str(item["order_id"])[:8] + "…"
-    cat_raw = (item.get("category_en") or "").strip()
-    cat = cat_raw.replace("_", " ").capitalize() if cat_raw else "No category"
-    price = f"R${_fmt_brl_short(item['price'])}"
-    status = str(item.get("order_status") or "")
-    if status == "delivered":
-        when = f"delivered {_fmt_short_date(item.get('delivered_date'))}"
-    else:
-        when = status.replace("_", " ")
-    return f"Order {short_id} · {cat} · {price} · {when}"
+def _unit_badge(refund_status: str | None) -> str | None:
+    if refund_status in ("approved", "approved_without_freight"):
+        return "Refunded"
+    if refund_status == "pending_approval":
+        return "Pending"
+    if refund_status == "rejected":
+        return "Rejected"
+    return None
+
+
+def build_order_groups(
+    items: list[dict[str, Any]],
+    refunds: list[dict[str, Any]],
+    fx_rate: Decimal | float,
+) -> list[dict[str, Any]]:
+    """Group orders -> identical products (product_id, price, freight) -> individual units."""
+    fx_dec = Decimal(str(fx_rate))
+    status_by_item: dict[tuple[str, int], str] = {}
+    for r in refunds:
+        key = (str(r["order_id"]), int(r["order_item_id"]))
+        status_by_item[key] = str(r["status"])
+
+    orders_map: dict[str, dict[str, Any]] = {}
+    for item in items:
+        oid = str(item["order_id"])
+        order_entry = orders_map.get(oid)
+        if order_entry is None:
+            order_entry = {
+                "order_id": oid,
+                "label": _order_label(oid, item.get("purchase_date"), item.get("order_status")),
+                "_groups_map": {},
+                "groups": [],
+            }
+            orders_map[oid] = order_entry
+
+        price_dec = Decimal(str(item["price"])).quantize(Decimal("0.01"))
+        freight_dec = Decimal(str(item["freight_value"])).quantize(Decimal("0.01"))
+        product_id = str(item.get("product_id") or "")
+        gkey = (product_id, str(price_dec), str(freight_dec))
+
+        groups_map = order_entry["_groups_map"]
+        group = groups_map.get(gkey)
+        if group is None:
+            cat_raw = (item.get("category_en") or "").strip()
+            cat = cat_raw.replace("_", " ").capitalize() if cat_raw else "No category"
+            unit_inr = (price_dec * fx_dec).quantize(Decimal("0.01"))
+            group = {
+                "category": cat,
+                "unit_inr": unit_inr,
+                "units": [],
+            }
+            groups_map[gkey] = group
+            order_entry["groups"].append(group)
+
+        oid_item_id = int(item["order_item_id"])
+        badge = _unit_badge(status_by_item.get((oid, oid_item_id)))
+        group["units"].append(
+            {
+                "unit_num": len(group["units"]) + 1,
+                "order_item_id": oid_item_id,
+                "order_item_key": f"{oid}|{oid_item_id}",
+                "badge": badge,
+                "disabled": badge is not None,
+                "default_checked": False,
+            }
+        )
+
+    result: list[dict[str, Any]] = []
+    for order_entry in orders_map.values():
+        groups_out: list[dict[str, Any]] = []
+        for g in order_entry["groups"]:
+            count = len(g["units"])
+            unit_word = "unit" if count == 1 else "units"
+            for u in g["units"]:
+                if not u["disabled"]:
+                    u["default_checked"] = True
+                    break
+            groups_out.append(
+                {
+                    "label": f"{g['category']} · {format_inr_indian(g['unit_inr'])} each · {count} {unit_word}",
+                    "units": g["units"],
+                }
+            )
+        result.append(
+            {
+                "order_id": order_entry["order_id"],
+                "label": order_entry["label"],
+                "groups": groups_out,
+            }
+        )
+    return result
 
 
 def _load_customer_order_items(store_db_path: Path, customer_ids: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -60,7 +144,8 @@ def _load_customer_order_items(store_db_path: Path, customer_ids: tuple[str, ...
     try:
         rows = conn.execute(
             f"""
-            SELECT o.order_id, oi.order_item_id, o.order_status,
+            SELECT o.order_id, oi.order_item_id, oi.product_id, o.order_status,
+                   substr(o.order_purchase_timestamp, 1, 10) AS purchase_date,
                    substr(o.order_delivered_customer_date, 1, 10) AS delivered_date,
                    oi.price, oi.freight_value,
                    t.product_category_name_english AS category_en
@@ -70,15 +155,12 @@ def _load_customer_order_items(store_db_path: Path, customer_ids: tuple[str, ...
             LEFT JOIN product_category_name_translation t
                 ON t.product_category_name = p.product_category_name
             WHERE o.customer_id IN ({placeholders})
-            ORDER BY o.order_purchase_timestamp DESC, oi.order_item_id ASC
-            LIMIT 30
+            ORDER BY o.order_purchase_timestamp DESC, o.order_id ASC, oi.order_item_id ASC
+            LIMIT 100
             """,
             customer_ids,
         ).fetchall()
-        result = [dict(r) for r in rows]
-        for r in result:
-            r["short_label"] = _short_order_label(r)
-        return result
+        return [dict(r) for r in rows]
     finally:
         conn.close()
 
@@ -120,6 +202,7 @@ def build_customer_router(
     def _render_home(state: CustomerUIState) -> HTMLResponse:
         items = _load_customer_order_items(settings.database_path, state.session.customer_ids)
         refunds = _load_customer_refunds(refunds_db_path, state.session.customer_unique_id)
+        order_groups = build_order_groups(items, refunds, settings.brl_to_inr_rate)
         html = render(
             "customer.html",
             mock_mode=mock_mode,
@@ -130,7 +213,7 @@ def build_customer_router(
             turn_id=state.next_turn_id,
             active_tab=state.active_tab,
             chat_history=state.chat_history,
-            order_items=items,
+            order_groups=order_groups,
             refunds=refunds,
             active_preview_id=state.active_preview_id,
             last_preview_text=state.last_preview_text,
@@ -238,16 +321,22 @@ def build_customer_router(
         state.active_tab = "refund"
         if isinstance(outcome, RefundPreview):
             ev = outcome.evaluation
+            fx_dec = Decimal(str(settings.brl_to_inr_rate))
+            price_inr = (ev.requested_amount_brl * fx_dec).quantize(Decimal("0.01"))
+            freight_inr = (ev.requested_freight_brl * fx_dec).quantize(Decimal("0.01"))
             state.active_preview_id = outcome.preview_id
             state.last_preview_text = None
             state.last_preview_card = {
                 "title": "Refund preview (not saved yet)",
-                "order_short": f"Order {ev.order_id[:8]}… · Item {ev.order_item_id}",
+                "order_id": ev.order_id,
+                "order_item_id": ev.order_item_id,
                 "status": ev.status,
                 "show_amounts": True,
-                "price_brl": f"{ev.requested_amount_brl:.2f}",
-                "freight_brl": f"{ev.requested_freight_brl:.2f}",
-                "total_inr": f"{ev.requested_amount_inr:.2f}",
+                "price_inr": str(price_inr),
+                "freight_inr": str(freight_inr),
+                "total_inr": str(ev.requested_amount_inr),
+                "price_brl_fmt": format_brl_compact(ev.requested_amount_brl),
+                "freight_brl_fmt": format_brl_compact(ev.requested_freight_brl),
                 "outcome_label": (
                     "Auto-approved on confirm"
                     if ev.status == "approved"
@@ -266,7 +355,8 @@ def build_customer_router(
             state.last_preview_text = None
             state.last_preview_card = {
                 "title": "Refund not eligible",
-                "order_short": f"Order {outcome.order_id[:8]}… · Item {outcome.order_item_id}",
+                "order_id": outcome.order_id,
+                "order_item_id": outcome.order_item_id,
                 "status": outcome.status,
                 "show_amounts": False,
                 "outcome_label": "Not eligible",
