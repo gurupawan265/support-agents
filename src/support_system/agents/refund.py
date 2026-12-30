@@ -82,64 +82,60 @@ def format_clarification_missing_item(order_id: str, item_ids: list[int]) -> str
     )
 
 
+def _fmt_inr(val: Any) -> str:
+    return f"₹{float(val):,.2f}"
+
+
+def _short_id(val: str) -> str:
+    return f"{val[:8]}…" if len(val) > 8 else val
+
+
 def format_refund_preview_message(preview: RefundPreview) -> str:
     ev = preview.evaluation
-    approval_note = (
-        "**Auto-approval applies** once confirmed."
+    outcome_line = (
+        "Eligible for automatic approval."
         if ev.status == "approved"
-        else f"**Human approval required** once confirmed (reason: `{ev.reason_code}`)."
+        else "Needs human review before approval."
     )
     freight_note = (
-        "- Freight note: Freight was **excluded** because freight can only be claimed for damaged items.\n"
+        " Shipping was excluded because shipping refunds apply only to damaged items."
         if (ev.claim_freight and not ev.is_damaged)
         else ""
     )
     return (
-        f"**Refund Preview (SYNTHETIC DEMO — not saved yet)**\n"
-        f"- Preview ID: `{preview.preview_id}` (one-time, expires `{preview.expires_at.isoformat()}`)\n"
-        f"- Order / Item: `{ev.order_id}` / item `{ev.order_item_id}`\n"
-        f"- Requested item price: `BRL {ev.requested_amount_brl}`\n"
-        f"- Requested freight: `BRL {ev.requested_freight_brl}`\n"
-        f"{freight_note}"
-        f"- Requested total (INR): `INR {ev.requested_amount_inr}` (`fx_rate_used={ev.fx_rate_used}`, `DEMO_TODAY={ev.demo_today_used}`)\n"
-        f"- Cumulative order refund total (INR): `INR {ev.cumulative_order_refund_inr}`\n"
-        f"- Expected outcome: {approval_note}\n\n"
-        f"Click **Confirm** to submit this refund request."
+        f"Refund preview: {_fmt_inr(ev.requested_amount_inr)} for item {ev.order_item_id} "
+        f"of order {_short_id(ev.order_id)}. {outcome_line}{freight_note} "
+        f"Click Confirm to submit (demo, no real money)."
     )
 
 
 def format_refund_denied_message(evaluation: RefundEvaluation) -> str:
     appeal_note = (
-        " You may appeal this rejected decision by requesting escalation to a human agent."
+        " You can submit an appeal for human review instead."
         if evaluation.reason_code == "already_rejected_appeal_only"
         else ""
     )
     return (
-        f"**Refund Not Eligible (SYNTHETIC DEMO)**\n"
-        f"- Reason code: `{evaluation.reason_code}`\n"
-        f"- Details: {evaluation.message}{appeal_note}"
+        f"Refund not eligible for item {evaluation.order_item_id} "
+        f"of order {_short_id(evaluation.order_id)} — {evaluation.message}{appeal_note} "
+        f"(demo, no real money)."
     )
 
 
 def format_refund_confirmed_message(record: RefundRecord) -> str:
-    approved_line = (
-        f"- Approved total: `INR {record.approved_amount_inr}` (item `BRL {record.approved_amount_brl}`, freight `BRL {record.approved_freight_brl}`)\n"
-        if record.approved_amount_inr is not None
-        else "- Approved total: pending human review\n"
-    )
+    amt = record.approved_amount_inr if record.approved_amount_inr is not None else record.requested_amount_inr
+    if record.status == "approved":
+        prefix = "Refund approved"
+    elif record.status == "approved_without_freight":
+        prefix = "Refund approved (item price only)"
+    else:
+        prefix = "Refund submitted for human review"
     return (
-        f"**Refund Request Recorded (SYNTHETIC DEMO — `is_synthetic=1`)**\n"
-        f"- Refund ID: `{record.refund_id}`\n"
-        f"- Order / Item: `{record.order_id}` / item `{record.order_item_id}`\n"
-        f"- Status: **`{record.status}`** (`approval_type={record.approval_type}`, `reason_code={record.reason_code}`)\n"
-        f"- Requested total: `INR {record.requested_amount_inr}` (item `BRL {record.requested_amount_brl}`, freight `BRL {record.requested_freight_brl}`, `fx_rate_used={record.fx_rate_used}`)\n"
-        f"{approved_line}"
+        f"{prefix}: {_fmt_inr(amt)} for item {record.order_item_id} "
+        f"of order {_short_id(record.order_id)}. Reference {_short_id(record.refund_id)} "
+        f"(demo, no real money)."
     )
 
 
 def format_refund_confirm_error(reason_code: str, message: str) -> str:
-    return (
-        f"**Could Not Confirm Refund Preview**\n"
-        f"- Reason code: `{reason_code}`\n"
-        f"- Details: {message}"
-    )
+    return f"Could not confirm refund preview — {message} (demo, no real money)."

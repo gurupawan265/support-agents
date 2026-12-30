@@ -260,7 +260,7 @@ def build_customer_router(
                     else None
                 ),
             }
-            state.last_banner = "Refund preview ready (0 model calls)."
+            state.last_banner = "Refund preview ready."
         else:
             state.active_preview_id = None
             state.last_preview_text = None
@@ -273,7 +273,7 @@ def build_customer_router(
                 "explanation": human_reason(outcome.reason_code),
                 "freight_note": None,
             }
-            state.last_banner = "Refund check finished (0 model calls)."
+            state.last_banner = "Refund check finished."
         return RedirectResponse(url="/customer", status_code=303)
 
     @router.post("/refund/confirm")
@@ -289,7 +289,7 @@ def build_customer_router(
         state.last_preview_card = None
         state.chat_history.append({"role": "assistant", "text": res.answer})
         state.active_tab = "history"
-        state.last_banner = "Refund confirm processed directly (0 model calls)."
+        state.last_banner = "Refund request confirmed."
         return RedirectResponse(url="/customer", status_code=303)
 
     @router.post("/appeal")

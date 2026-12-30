@@ -143,7 +143,7 @@ def test_pending_approval_and_prompt_injection_cannot_skip_approval(tmp_path: Pa
     )
     assert prev.preview_id is not None
     assert prev.refund_status == "pending_approval"
-    assert "Human approval required" in prev.answer
+    assert "Needs human review before approval" in prev.answer
 
     conf = wf.confirm_refund(session=alice, preview_id=prev.preview_id)
     assert conf.refund_status == "pending_approval"
@@ -160,7 +160,8 @@ def test_ineligible_item_denied_without_preview(tmp_path: Path) -> None:
     res = asyncio.run(wf.handle_message(session=alice, user_message="Refund item 3 on ord_a1"))
     assert res.preview_id is None
     assert res.refund_status == "denied"
-    assert "excluded_category" in res.answer
+    assert res.reason_code == "excluded_category"
+    assert "excluded from returns and refunds" in res.answer.lower()
 
 
 def test_ambiguous_missing_item_asks_and_never_guesses(tmp_path: Path) -> None:
@@ -189,13 +190,15 @@ def test_expired_double_confirm_and_other_customer_preview_blocked(tmp_path: Pat
 
     # Another customer cannot confirm Alice's preview.
     stolen = wf.confirm_refund(session=bob, preview_id=prev.preview_id)
-    assert "unauthorized" in stolen.answer
+    assert stolen.reason_code == "unauthorized"
 
     # Valid first confirm succeeds; second confirm (double confirm) fails.
     first = wf.confirm_refund(session=alice, preview_id=prev.preview_id)
     assert first.refund_status == "approved"
+    assert "Refund approved: ₹1,600.00 for item 1" in first.answer
+    assert "(demo, no real money)" in first.answer
     second = wf.confirm_refund(session=alice, preview_id=prev.preview_id)
-    assert "preview_already_used" in second.answer
+    assert second.reason_code == "preview_already_used"
 
     # Expired preview fails.
     wf2 = SupportWorkflow(
@@ -213,4 +216,4 @@ def test_expired_double_confirm_and_other_customer_preview_blocked(tmp_path: Pat
     conn.close()
 
     expired = wf.confirm_refund(session=alice, preview_id=prev2.preview_id)
-    assert "preview_expired" in expired.answer
+    assert expired.reason_code == "preview_expired"

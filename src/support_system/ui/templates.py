@@ -32,6 +32,33 @@ _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
 
 
+def _fmt_inr_filter(val: object) -> str:
+    try:
+        return f"₹{float(val):,.2f}"  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return str(val)
+
+
+def _fmt_demo_date_filter(iso_date: str | None) -> str:
+    from datetime import date as _date
+
+    if not iso_date:
+        return "—"
+    try:
+        d = _date.fromisoformat(str(iso_date)[:10])
+        return d.strftime("%d %b %Y").lstrip("0")
+    except ValueError:
+        return str(iso_date)
+
+
+def _fmt_fx_filter(val: object) -> str:
+    try:
+        num = float(val)  # type: ignore[arg-type]
+        return f"{int(num)}" if num.is_integer() else f"{num:g}"
+    except (TypeError, ValueError):
+        return str(val)
+
+
 def human_reason(code: str | None) -> str:
     """Convert internal reason/status codes into plain-English sentences."""
     if not code:
@@ -315,7 +342,7 @@ _TEMPLATES = {
     <p class="meta" style="margin-top:14px; margin-bottom:0;">Demo customer ID: <code>c8460e4251689ba205045f3ea17884a1</code> · <a href="/approver">Approver login</a></p>
   </div>
   <footer>
-    <span>SYNTHETIC DEMO · Reference date: <strong>DEMO_TODAY={{ demo_today }}</strong> · Static FX rate: <code>BRL_TO_INR_RATE={{ fx_rate }}</code></span>
+    <span>Synthetic demo · Demo date {{ demo_today | fmt_demo_date }} · 1 BRL = ₹{{ fx_rate | fmt_fx }}</span>
     <span>Non-commercial portfolio project</span>
   </footer>
 </body>
@@ -374,7 +401,7 @@ _TEMPLATES = {
   <div id="tab-refund" class="tab-panel {{ 'active' if active_tab == 'refund' else '' }}">
     <div class="card">
       <h2>Request refund</h2>
-      <p class="meta">Pick an item below to check eligibility instantly (0 model calls). Nothing is saved until you click Confirm.</p>
+      <p class="meta">Pick an item below to check eligibility instantly. Nothing is saved until you click Confirm.</p>
       {% if order_items %}
         <form method="post" action="/customer/refund/preview">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -402,7 +429,7 @@ _TEMPLATES = {
           {% if preview_card.show_amounts %}
             <div class="preview-row"><span class="lbl">Item price</span><span>R${{ preview_card.price_brl }}</span></div>
             <div class="preview-row"><span class="lbl">Shipping refund</span><span>R${{ preview_card.freight_brl }}</span></div>
-            <div class="preview-row"><span class="lbl">Total</span><strong>INR {{ preview_card.total_inr }}</strong></div>
+            <div class="preview-row"><span class="lbl">Total</span><strong>{{ preview_card.total_inr | fmt_inr }}</strong></div>
           {% endif %}
           <div class="preview-row"><span class="lbl">Outcome</span><span>{{ preview_card.outcome_label }}</span></div>
           <p class="meta" style="margin:8px 0 0;">{{ preview_card.explanation }}</p>
@@ -444,8 +471,8 @@ _TEMPLATES = {
                   <span class="pill pill-err">{{ r.status | human_reason }}</span>
                 {% endif %}
               </td>
-              <td>INR {{ r.requested_amount_inr }}</td>
-              <td>{% if r.approved_amount_inr is not none %}INR {{ r.approved_amount_inr }}{% else %}—{% endif %}</td>
+              <td>{{ r.requested_amount_inr | fmt_inr }}</td>
+              <td>{% if r.approved_amount_inr is not none %}{{ r.approved_amount_inr | fmt_inr }}{% else %}—{% endif %}</td>
               <td>
                 {% if r.rejection_reason %}{{ r.rejection_reason }}{% else %}{{ r.reason_code | human_reason }}{% endif %}
                 {% if r.status == 'rejected' %}
@@ -467,7 +494,7 @@ _TEMPLATES = {
   </div>
 
   <footer>
-    <span>SYNTHETIC DEMO · Reference date: <strong>DEMO_TODAY={{ demo_today }}</strong> · Static FX rate: <code>BRL_TO_INR_RATE={{ fx_rate }}</code></span>
+    <span>Synthetic demo · Demo date {{ demo_today | fmt_demo_date }} · 1 BRL = ₹{{ fx_rate | fmt_fx }}</span>
     <span><a href="/approver">Approver view</a></span>
   </footer>
 </body>
@@ -533,7 +560,7 @@ _TEMPLATES = {
           {% for r in pending %}
           <tr data-refund-id="{{ r.refund_id }}">
             <td><strong>{{ r.order_id[:8] }}…</strong> · Item {{ r.order_item_id }}<br><span class="meta">Account {{ r.customer_unique_id[:8] }}…</span></td>
-            <td>Item: R${{ r.requested_amount_brl }}<br>Shipping: R${{ r.requested_freight_brl }}<br><strong>Total: INR {{ r.requested_amount_inr }}</strong></td>
+            <td>Item: R${{ r.requested_amount_brl }}<br>Shipping: R${{ r.requested_freight_brl }}<br><strong>Total: {{ r.requested_amount_inr | fmt_inr }}</strong></td>
             <td>{{ r.reason_code | human_reason }}{% if r.is_damaged %}<br><span class="meta">Item reported damaged</span>{% endif %}{% if r.claim_freight %}<br><span class="meta">Shipping refund requested</span>{% endif %}</td>
             <td>
               <form method="post" action="/approver/decision" style="margin-bottom:6px;">
@@ -566,7 +593,7 @@ _TEMPLATES = {
   </div>
 
   <footer>
-    <span>SYNTHETIC DEMO · Reference date: <strong>DEMO_TODAY={{ demo_today }}</strong> · Static FX rate: <code>BRL_TO_INR_RATE={{ fx_rate }}</code></span>
+    <span>Synthetic demo · Demo date {{ demo_today | fmt_demo_date }} · 1 BRL = ₹{{ fx_rate | fmt_fx }}</span>
     <span><a href="/customer">Customer chat</a></span>
   </footer>
 </body>
@@ -579,6 +606,9 @@ ENV = Environment(
 )
 ENV.filters["fmt_md"] = format_safe_markdown
 ENV.filters["human_reason"] = human_reason
+ENV.filters["fmt_inr"] = _fmt_inr_filter
+ENV.filters["fmt_demo_date"] = _fmt_demo_date_filter
+ENV.filters["fmt_fx"] = _fmt_fx_filter
 
 
 def render(template_name: str, **context: object) -> str:

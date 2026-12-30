@@ -113,11 +113,11 @@ def test_customer_auth_csrf_xss_picker_confirm_and_appeal(tmp_path: Path) -> Non
     # Unauthenticated POST rejected.
     assert client.post("/customer/chat", data={"message": "hi", "csrf_token": "x"}).status_code == 401
 
-    # Login page shows MOCK MODEL MODE & DEMO_TODAY.
+    # Login page shows MOCK MODEL MODE & clean footer.
     login_page = client.get("/customer")
     assert login_page.status_code == 200
     assert "MOCK MODEL MODE" in login_page.text
-    assert "DEMO_TODAY=2018-09-01" in login_page.text
+    assert "Demo date 1 Sep 2018 · 1 BRL = ₹16" in login_page.text
 
     # Bad login fails with 401.
     assert client.post("/customer/login", data={"customer_unique_id": "nope"}).status_code == 401
@@ -150,19 +150,21 @@ def test_customer_auth_csrf_xss_picker_confirm_and_appeal(tmp_path: Path) -> Non
         },
     )
     assert prev_resp.status_code == 200
-    assert "0 model calls" in prev_resp.text
+    assert "0 model calls" not in prev_resp.text
+    assert "Refund preview ready." in prev_resp.text
     m = re.search(r'name="preview_id"\s+value="([^"]+)"', prev_resp.text)
     assert m
     preview_id = m.group(1)
 
-    # Confirm writes pending_approval refund directly (0 model calls).
+    # Confirm writes pending_approval refund directly.
     conf_resp = client.post(
         "/customer/refund/confirm",
         data={"preview_id": preview_id, "csrf_token": csrf},
     )
     assert conf_resp.status_code == 200
-    assert "pending_approval" in conf_resp.text
-    assert "0 model calls" in conf_resp.text
+    assert "Waiting for human review" in conf_resp.text
+    assert "Refund submitted for human review:" in conf_resp.text
+    assert "0 model calls" not in conf_resp.text
 
     # Now log in on approver page with separate credentials.
     assert client.post("/approver/decision", data={"refund_id": "x", "decision": "approve", "csrf_token": "x"}).status_code == 401
@@ -249,7 +251,7 @@ def test_approver_approve_without_freight(tmp_path: Path) -> None:
 
     cust_after = client.get("/customer")
     assert "Approved (item price only, shipping excluded)" in cust_after.text
-    assert "1600.0" in cust_after.text
+    assert "₹1,600.00" in cust_after.text
 
 
 def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
@@ -268,7 +270,7 @@ def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
     )
     assert prev.status_code == 200
     assert "R$0.00" in prev.text
-    assert "INR 1600.00" in prev.text
+    assert "₹1,600.00" in prev.text
     assert "excluded" in prev.text.lower()
     assert "damaged" in prev.text.lower()
 
@@ -276,7 +278,9 @@ def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
     conf = client.post("/customer/refund/confirm", data={"preview_id": preview_id, "csrf_token": csrf})
     assert conf.status_code == 200
     assert "Approved" in conf.text
-    assert "INR 1600.00" in conf.text
+    assert "₹1,600.00" in conf.text
+    assert "Refund approved: ₹1,600.00 for item 1 of order ord_a1" in conf.text
+    assert "(demo, no real money)" in conf.text
 
 
 def test_ui_duplicate_chat_turn_id_safe_markdown_tabs_and_plain_reasons(tmp_path: Path) -> None:
