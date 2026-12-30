@@ -1,32 +1,294 @@
-"""Jinja2 templates with autoescaping enabled against XSS in chat/review text."""
+"""Jinja2 templates with autoescaping, safe markdown subset, and plain-English status labels."""
 
 from __future__ import annotations
 
+import re
+
 from jinja2 import DictLoader, Environment, select_autoescape
+from markupsafe import Markup, escape
+
+_HUMAN_REASONS: dict[str, str] = {
+    "auto_approved": "Eligible for automatic approval (total is within the INR 5,000 limit).",
+    "above_threshold": "Order total exceeds INR 5,000, so a human reviewer must approve it.",
+    "damage_freight_claim": "Damaged-item claim asking for shipping refund needs human review.",
+    "missing_category": "Product has no listed category, so a human reviewer must check it.",
+    "excluded_category": "This product category is excluded from returns and refunds.",
+    "outside_return_window": "This order is past the 30-day return window.",
+    "duplicate_refund": "A refund for this item is already approved or waiting for review.",
+    "already_rejected_appeal_only": "A refund for this item was rejected. You can submit an appeal instead.",
+    "unauthorized": "This order does not belong to your account.",
+    "ineligible_status": "Only delivered orders are eligible for automatic refunds.",
+    "missing_delivery_date": "No delivery date is recorded for this order.",
+    "invalid_reference_date": "The demo reference date is earlier than the delivery date.",
+    "item_not_found": "That item could not be found on this order.",
+    "approved": "Approved",
+    "approved_without_freight": "Approved (item price only, shipping excluded)",
+    "pending_approval": "Waiting for human review",
+    "rejected": "Rejected",
+    "denied": "Not eligible",
+}
+
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+
+
+def human_reason(code: str | None) -> str:
+    """Convert internal reason/status codes into plain-English sentences."""
+    if not code:
+        return "—"
+    return _HUMAN_REASONS.get(code, code.replace("_", " ").capitalize())
+
+
+def format_safe_markdown(text: str | None) -> Markup:
+    """Safely render `**bold**` and `` `code` `` while escaping ALL raw HTML against XSS."""
+    if not text:
+        return Markup("")
+    # Escape ALL HTML first so raw tags like <script> remain inert text forever.
+    safe = str(escape(text))
+    safe = _INLINE_CODE_RE.sub(r"<code>\1</code>", safe)
+    safe = _BOLD_RE.sub(r"<strong>\1</strong>", safe)
+    return Markup(safe)
+
 
 _BASE_STYLE = """
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; color: #1f2937; background: #f8fafc; }
-  .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 14px; }
+  :root {
+    --bg: #f4f6f9;
+    --surface: #ffffff;
+    --border: #e2e8f0;
+    --text: #1e293b;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-dark: #1d4ed8;
+    --bubble-user: #2563eb;
+    --bubble-bot: #f1f5f9;
+    --warn: #d97706;
+    --danger: #dc2626;
+    --ok-bg: #dcfce7;
+    --ok-text: #166534;
+    --pend-bg: #fef3c7;
+    --pend-text: #92400e;
+    --err-bg: #fee2e2;
+    --err-text: #991b1b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 20px 16px 32px;
+    color: var(--text);
+    background: var(--bg);
+    line-height: 1.45;
+  }
+  header.topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { font-size: 20px; margin: 0; font-weight: 700; }
+  .pill {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: #e0f2fe;
+    color: #075985;
+  }
+  .pill-mock { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
+  .pill-ok { background: var(--ok-bg); color: var(--ok-text); }
+  .pill-pend { background: var(--pend-bg); color: var(--pend-text); }
+  .pill-err { background: var(--err-bg); color: var(--err-text); }
+  .banner {
+    padding: 10px 14px;
+    border-radius: 8px;
+    margin-bottom: 14px;
+    font-size: 13px;
+  }
   .banner-mock { background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; font-weight: 600; }
-  .banner-info { background: #e0f2fe; border: 1px solid #38bdf8; color: #075985; }
-  .banner-err { background: #fee2e2; border: 1px solid #ef4444; color: #991b1b; }
-  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
-  h1, h2 { margin-top: 0; }
-  .meta { font-size: 13px; color: #475569; margin-bottom: 12px; }
-  .msg { padding: 8px 12px; border-radius: 8px; margin: 8px 0; white-space: pre-wrap; }
-  .msg-user { background: #dbeafe; }
-  .msg-bot { background: #f1f5f9; }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  th, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; vertical-align: top; }
-  th { background: #f1f5f9; }
-  button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 7px 12px; cursor: pointer; font-size: 13px; }
-  button.secondary { background: #475569; }
-  button.warn { background: #d97706; }
-  button.danger { background: #dc2626; }
-  input[type=text], input[type=password], select { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
+  .banner-info { background: #e0f2fe; border: 1px solid #7dd3fc; color: #075985; }
+  .banner-err { background: var(--err-bg); border: 1px solid #f87171; color: var(--err-text); }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 16px;
+  }
+  .tab-btn {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 10px 16px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .tab-btn:hover { color: var(--text); background: transparent; }
+  .tab-btn.active { color: var(--primary); border-bottom-color: var(--primary); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px;
+    margin-bottom: 16px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  .card h2 { font-size: 16px; margin: 0 0 8px; }
+  .meta { font-size: 13px; color: var(--muted); margin: 0 0 12px; }
+  .chat-window {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 220px;
+    max-height: 460px;
+    overflow-y: auto;
+    padding: 6px 2px 12px;
+  }
+  .bubble-row { display: flex; }
+  .bubble-row.user { justify-content: flex-end; }
+  .bubble-row.bot { justify-content: flex-start; }
+  .bubble {
+    max-width: 78%;
+    padding: 10px 14px;
+    border-radius: 14px;
+    font-size: 14px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .bubble-user {
+    background: var(--bubble-user);
+    color: #ffffff;
+    border-bottom-right-radius: 4px;
+  }
+  .bubble-bot {
+    background: var(--bubble-bot);
+    color: var(--text);
+    border-bottom-left-radius: 4px;
+  }
+  .bubble code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12.5px;
+    background: rgba(15, 23, 42, 0.07);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .bubble-user code { background: rgba(255, 255, 255, 0.2); }
+  .bubble-label {
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .bubble-wrap { display: flex; flex-direction: column; max-width: 100%; }
+  .bubble-row.user .bubble-label { text-align: right; }
+  .chat-form {
+    display: flex;
+    gap: 8px;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+    margin-top: 6px;
+  }
+  .preview-card {
+    border: 1px solid #bfdbfe;
+    background: #f8fbff;
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-top: 14px;
+    max-width: 480px;
+  }
+  .preview-card h3 { margin: 0 0 8px; font-size: 14px; }
+  .preview-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 13px;
+    padding: 3px 0;
+  }
+  .preview-row span.lbl { color: var(--muted); }
+  .preview-note { font-size: 12.5px; color: #92400e; background: #fef3c7; padding: 6px 10px; border-radius: 6px; margin-top: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { border-bottom: 1px solid var(--border); padding: 10px 8px; text-align: left; vertical-align: top; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); }
+  button {
+    background: var(--primary);
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 14px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  button:hover { background: var(--primary-dark); }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  button.secondary { background: #e2e8f0; color: #1e293b; }
+  button.secondary:hover { background: #cbd5e1; }
+  button.warn { background: var(--warn); }
+  button.warn:hover { background: #b45309; }
+  button.danger { background: var(--danger); }
+  button.danger:hover { background: #b91c1c; }
+  input[type=text], input[type=password], select {
+    padding: 8px 10px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 13.5px;
+    background: #fff;
+  }
+  select { max-width: 100%; width: 100%; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  footer {
+    margin-top: 24px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  footer a { color: var(--muted); }
 </style>
+"""
+
+_TAB_AND_GUARD_JS = """
+<script>
+  function showTab(name) {
+    document.querySelectorAll('.tab-btn').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-tab') === name);
+    });
+    document.querySelectorAll('.tab-panel').forEach(function (p) {
+      p.classList.toggle('active', p.id === 'tab-' + name);
+    });
+  }
+  document.addEventListener('DOMContentLoaded', function () {
+    var win = document.getElementById('chat-window');
+    if (win) { win.scrollTop = win.scrollHeight; }
+    var form = document.getElementById('chat-form');
+    if (form) {
+      var submitted = false;
+      form.addEventListener('submit', function (e) {
+        if (submitted) {
+          e.preventDefault();
+          return false;
+        }
+        submitted = true;
+        var btn = document.getElementById('send-btn');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Sending...';
+        }
+      });
+    }
+  });
+</script>
 """
 
 _TEMPLATES = {
@@ -34,177 +296,257 @@ _TEMPLATES = {
 <html lang="en">
 <head><meta charset="utf-8"><title>Customer Login — Support Demo</title>""" + _BASE_STYLE + """</head>
 <body>
-  {% if mock_mode %}<div class="banner banner-mock">MOCK MODEL MODE — No live OpenRouter API calls are made</div>{% endif %}
-  <div class="banner banner-info">SYNTHETIC DEMO · <strong>DEMO_TODAY={{ demo_today }}</strong> · Static rate: <code>BRL_TO_INR_RATE={{ fx_rate }}</code></div>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Customer Support</h1>
+      <span class="pill">Synthetic Demo</span>
+      {% if mock_mode %}<span class="pill pill-mock">MOCK MODEL MODE</span>{% endif %}
+    </div>
+  </header>
+  {% if mock_mode %}<div class="banner banner-mock">MOCK MODEL MODE — No live API calls are made</div>{% endif %}
   <div class="card">
-    <h1>Customer Support Login</h1>
-    <p class="meta">Simulated login using an Olist <code>customer_unique_id</code>. Sessions are isolated to your orders only.</p>
+    <h2>Sign in to your account</h2>
+    <p class="meta">Simulated login using an Olist <code>customer_unique_id</code>. Your session can only access your own orders.</p>
     {% if error %}<div class="banner banner-err">{{ error }}</div>{% endif %}
     <form method="post" action="/customer/login" class="row">
-      <input type="text" name="customer_unique_id" placeholder="customer_unique_id" required style="width: 320px;">
+      <input type="text" name="customer_unique_id" placeholder="customer_unique_id" required style="flex:1; min-width:260px;">
       <button type="submit">Log in</button>
     </form>
-    <p class="meta" style="margin-top:12px;">Example demo multi-order ID: <code>c8460e4251689ba205045f3ea17884a1</code> · Approver? <a href="/approver">Go to Approver Login</a></p>
+    <p class="meta" style="margin-top:14px; margin-bottom:0;">Demo customer ID: <code>c8460e4251689ba205045f3ea17884a1</code> · <a href="/approver">Approver login</a></p>
   </div>
+  <footer>
+    <span>SYNTHETIC DEMO · Reference date: <strong>DEMO_TODAY={{ demo_today }}</strong> · Static FX rate: <code>BRL_TO_INR_RATE={{ fx_rate }}</code></span>
+    <span>Non-commercial portfolio project</span>
+  </footer>
 </body>
 </html>""",
     "customer.html": """<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Customer Support Chat — Demo</title>""" + _BASE_STYLE + """</head>
+<head><meta charset="utf-8"><title>Customer Support — Demo</title>""" + _BASE_STYLE + _TAB_AND_GUARD_JS + """</head>
 <body>
-  {% if mock_mode %}<div class="banner banner-mock">MOCK MODEL MODE — No live OpenRouter API calls are made</div>{% endif %}
-  <div class="banner banner-info">
-    SYNTHETIC DEMO · <strong>DEMO_TODAY={{ demo_today }}</strong> · Rate: <code>BRL_TO_INR_RATE={{ fx_rate }}</code> ·
-    Logged in as <code>{{ customer_unique_id }}</code>
-    <form method="post" action="/customer/logout" style="display:inline; float:right;">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="secondary">Log out</button>
-    </form>
-  </div>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Customer Support</h1>
+      <span class="pill">Synthetic Demo</span>
+      {% if mock_mode %}<span class="pill pill-mock">MOCK MODEL MODE</span>{% endif %}
+    </div>
+    <div class="row">
+      <span class="meta" style="margin:0;">Account <code>{{ customer_unique_id[:8] }}…</code></span>
+      <form method="post" action="/customer/logout" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary">Log out</button>
+      </form>
+    </div>
+  </header>
 
+  {% if mock_mode %}<div class="banner banner-mock">MOCK MODEL MODE — No live API calls are made</div>{% endif %}
   {% if banner %}<div class="banner banner-info">{{ banner }}</div>{% endif %}
 
-  <div class="card">
-    <h2>Support Chat</h2>
-    {% for m in chat_history %}
-      <div class="msg {{ 'msg-user' if m.role == 'user' else 'msg-bot' }}"><strong>{{ 'You' if m.role == 'user' else 'Assistant' }}:</strong> {{ m.text }}</div>
-    {% else %}
-      <p class="meta">Ask a policy question, check an order, or request escalation.</p>
-    {% endfor %}
-    <form method="post" action="/customer/chat" class="row" style="margin-top:10px;">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input type="text" name="message" placeholder="Type your message..." required style="flex:1; min-width:260px;">
-      <button type="submit">Send</button>
-    </form>
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab-btn {{ 'active' if active_tab == 'chat' else '' }}" data-tab="chat" onclick="showTab('chat')">Chat</button>
+    <button type="button" class="tab-btn {{ 'active' if active_tab == 'refund' else '' }}" data-tab="refund" onclick="showTab('refund')">Request refund</button>
+    <button type="button" class="tab-btn {{ 'active' if active_tab == 'history' else '' }}" data-tab="history" onclick="showTab('history')">My refunds ({{ refunds|length }})</button>
   </div>
 
-  <div class="card">
-    <h2>Request Refund (Order &amp; Item Picker — 0 LLM calls)</h2>
-    <p class="meta">Goes directly to deterministic Python rules and creates a one-time preview.</p>
-    {% if order_items %}
-      <form method="post" action="/customer/refund/preview">
+  <div id="tab-chat" class="tab-panel {{ 'active' if active_tab == 'chat' else '' }}">
+    <div class="card">
+      <div id="chat-window" class="chat-window">
+        {% for m in chat_history %}
+          <div class="bubble-row {{ 'user' if m.role == 'user' else 'bot' }}">
+            <div class="bubble-wrap">
+              <div class="bubble-label">{{ 'You' if m.role == 'user' else 'Assistant' }}</div>
+              <div class="bubble {{ 'bubble-user' if m.role == 'user' else 'bubble-bot' }}">{{ m.text | fmt_md }}</div>
+            </div>
+          </div>
+        {% else %}
+          <p class="meta">Ask about return policies, check your order status, or request help from a human agent.</p>
+        {% endfor %}
+      </div>
+      <form id="chat-form" method="post" action="/customer/chat" class="chat-form">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <div class="row">
-          <select name="order_item_key" required>
-            {% for item in order_items %}
-              <option value="{{ item.order_id }}|{{ item.order_item_id }}">
-                Order {{ item.order_id }} · Item {{ item.order_item_id }} · {{ item.order_status }} · Delivered {{ item.delivered_date or 'N/A' }} · BRL {{ item.price }} (+{{ item.freight_value }} freight) · {{ item.category_en or 'no category' }}
-              </option>
+        <input type="hidden" name="turn_id" value="{{ turn_id }}">
+        <input type="text" name="message" placeholder="Type your message..." required style="flex:1; min-width:200px;">
+        <button id="send-btn" type="submit">Send</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="tab-refund" class="tab-panel {{ 'active' if active_tab == 'refund' else '' }}">
+    <div class="card">
+      <h2>Request refund</h2>
+      <p class="meta">Pick an item below to check eligibility instantly (0 model calls). Nothing is saved until you click Confirm.</p>
+      {% if order_items %}
+        <form method="post" action="/customer/refund/preview">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div style="margin-bottom:10px;">
+            <select name="order_item_key" required>
+              {% for item in order_items %}
+                <option value="{{ item.order_id }}|{{ item.order_item_id }}">{{ item.short_label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="row">
+            <label><input type="checkbox" name="is_damaged" value="1"> Item arrived damaged</label>
+            <label><input type="checkbox" name="claim_freight" value="1"> Claim shipping refund (damaged items only)</label>
+            <button type="submit">Preview refund</button>
+          </div>
+        </form>
+      {% else %}
+        <p class="meta">No orders found for this account.</p>
+      {% endif %}
+
+      {% if preview_card %}
+        <div class="preview-card" data-status="{{ preview_card.status }}">
+          <h3>{{ preview_card.title }}</h3>
+          <div class="preview-row"><span class="lbl">Order</span><span>{{ preview_card.order_short }}</span></div>
+          {% if preview_card.show_amounts %}
+            <div class="preview-row"><span class="lbl">Item price</span><span>R${{ preview_card.price_brl }}</span></div>
+            <div class="preview-row"><span class="lbl">Shipping refund</span><span>R${{ preview_card.freight_brl }}</span></div>
+            <div class="preview-row"><span class="lbl">Total</span><strong>INR {{ preview_card.total_inr }}</strong></div>
+          {% endif %}
+          <div class="preview-row"><span class="lbl">Outcome</span><span>{{ preview_card.outcome_label }}</span></div>
+          <p class="meta" style="margin:8px 0 0;">{{ preview_card.explanation }}</p>
+          {% if preview_card.freight_note %}
+            <div class="preview-note">{{ preview_card.freight_note }}</div>
+          {% endif %}
+          {% if active_preview_id %}
+            <form method="post" action="/customer/refund/confirm" style="margin-top:12px;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="preview_id" value="{{ active_preview_id }}">
+              <button type="submit" class="warn">Confirm refund</button>
+            </form>
+          {% endif %}
+        </div>
+      {% elif last_preview_text %}
+        <div class="preview-card">
+          <div style="font-size:13.5px; white-space:pre-wrap;">{{ last_preview_text | fmt_md }}</div>
+        </div>
+      {% endif %}
+    </div>
+  </div>
+
+  <div id="tab-history" class="tab-panel {{ 'active' if active_tab == 'history' else '' }}">
+    <div class="card">
+      <h2>My refunds</h2>
+      {% if refunds %}
+        <table>
+          <thead><tr><th>Order</th><th>Status</th><th>Requested</th><th>Approved</th><th>Details</th></tr></thead>
+          <tbody>
+            {% for r in refunds %}
+            <tr data-status="{{ r.status }}">
+              <td>{{ r.order_id[:8] }}… · Item {{ r.order_item_id }}</td>
+              <td>
+                {% if r.status in ('approved', 'approved_without_freight') %}
+                  <span class="pill pill-ok">{{ r.status | human_reason }}</span>
+                {% elif r.status == 'pending_approval' %}
+                  <span class="pill pill-pend">{{ r.status | human_reason }}</span>
+                {% else %}
+                  <span class="pill pill-err">{{ r.status | human_reason }}</span>
+                {% endif %}
+              </td>
+              <td>INR {{ r.requested_amount_inr }}</td>
+              <td>{% if r.approved_amount_inr is not none %}INR {{ r.approved_amount_inr }}{% else %}—{% endif %}</td>
+              <td>
+                {% if r.rejection_reason %}{{ r.rejection_reason }}{% else %}{{ r.reason_code | human_reason }}{% endif %}
+                {% if r.status == 'rejected' %}
+                  <form method="post" action="/customer/appeal" style="margin-top:6px;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="refund_id" value="{{ r.refund_id }}">
+                    <button type="submit" class="danger">Appeal Rejected Refund</button>
+                  </form>
+                {% endif %}
+              </td>
+            </tr>
             {% endfor %}
-          </select>
-        </div>
-        <div class="row" style="margin-top:8px;">
-          <label><input type="checkbox" name="is_damaged" value="1"> Item arrived damaged</label>
-          <label><input type="checkbox" name="claim_freight" value="1"> Claim freight reimbursement (requires human approval)</label>
-          <button type="submit">Preview Refund</button>
-        </div>
-      </form>
-    {% else %}
-      <p class="meta">No orders found for this account.</p>
-    {% endif %}
-
-    {% if last_preview_text %}
-      <div class="msg msg-bot" style="margin-top:12px;">{{ last_preview_text }}</div>
-    {% endif %}
-    {% if active_preview_id %}
-      <form method="post" action="/customer/refund/confirm" style="margin-top:8px;">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="preview_id" value="{{ active_preview_id }}">
-        <button type="submit" class="warn">Confirm Refund ({{ active_preview_id }})</button>
-      </form>
-    {% endif %}
+          </tbody>
+        </table>
+      {% else %}
+        <p class="meta">No synthetic refund records yet for this account.</p>
+      {% endif %}
+    </div>
   </div>
 
-  <div class="card">
-    <h2>Your Refund Records (Synthetic)</h2>
-    {% if refunds %}
-      <table>
-        <thead><tr><th>Refund ID</th><th>Order / Item</th><th>Status</th><th>Requested (INR)</th><th>Approved (INR)</th><th>Reason / Action</th></tr></thead>
-        <tbody>
-          {% for r in refunds %}
-          <tr>
-            <td><code>{{ r.refund_id }}</code></td>
-            <td><code>{{ r.order_id }}</code> / {{ r.order_item_id }}</td>
-            <td><strong>{{ r.status }}</strong></td>
-            <td>{{ r.requested_amount_inr }}</td>
-            <td>{{ r.approved_amount_inr if r.approved_amount_inr is not none else '—' }}</td>
-            <td>
-              {% if r.rejection_reason %}{{ r.rejection_reason }}{% else %}{{ r.reason_code or '—' }}{% endif %}
-              {% if r.status == 'rejected' %}
-                <form method="post" action="/customer/appeal" style="margin-top:6px;">
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="refund_id" value="{{ r.refund_id }}">
-                  <button type="submit" class="danger">Appeal Rejected Refund</button>
-                </form>
-              {% endif %}
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    {% else %}
-      <p class="meta">No synthetic refund records yet for this account.</p>
-    {% endif %}
-  </div>
+  <footer>
+    <span>SYNTHETIC DEMO · Reference date: <strong>DEMO_TODAY={{ demo_today }}</strong> · Static FX rate: <code>BRL_TO_INR_RATE={{ fx_rate }}</code></span>
+    <span><a href="/approver">Approver view</a></span>
+  </footer>
 </body>
 </html>""",
     "approver_login.html": """<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Approver Login — Support Demo</title>""" + _BASE_STYLE + """</head>
 <body>
-  {% if mock_mode %}<div class="banner banner-mock">MOCK MODEL MODE — No live OpenRouter API calls are made</div>{% endif %}
+  <header class="topbar">
+    <div class="brand">
+      <h1>Refund Approvals</h1>
+      <span class="pill">Synthetic Demo</span>
+      {% if mock_mode %}<span class="pill pill-mock">MOCK MODEL MODE</span>{% endif %}
+    </div>
+  </header>
+  {% if mock_mode %}<div class="banner banner-mock">MOCK MODEL MODE — No live API calls are made</div>{% endif %}
   <div class="card">
-    <h1>Human Approver Login</h1>
-    <p class="meta">Separate credentials enforced on the server (<code>APPROVER_USERNAME</code> / <code>APPROVER_PASSWORD_HASH</code>).</p>
+    <h2>Approver sign in</h2>
+    <p class="meta">Separate credentials verified on the server.</p>
     {% if error %}<div class="banner banner-err">{{ error }}</div>{% endif %}
     <form method="post" action="/approver/login" class="row">
       <input type="text" name="username" placeholder="Username" required>
       <input type="password" name="password" placeholder="Password" required>
       <button type="submit">Sign in</button>
     </form>
-    <p class="meta" style="margin-top:12px;">Customer? <a href="/customer">Go to Customer Chat</a></p>
+    <p class="meta" style="margin-top:14px; margin-bottom:0;"><a href="/customer">Back to Customer Chat</a></p>
   </div>
+  <footer>
+    <span>SYNTHETIC DEMO · Server-side session &amp; CSRF protected</span>
+    <span>Non-commercial portfolio project</span>
+  </footer>
 </body>
 </html>""",
     "approver.html": """<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Refund Approvals — Support Demo</title>""" + _BASE_STYLE + """</head>
 <body>
-  {% if mock_mode %}<div class="banner banner-mock">MOCK MODEL MODE — No live OpenRouter API calls are made</div>{% endif %}
-  <div class="banner banner-info">
-    SYNTHETIC DEMO · Signed in as Approver <code>{{ username }}</code>
-    <form method="post" action="/approver/logout" style="display:inline; float:right;">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="secondary">Log out</button>
-    </form>
-  </div>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Refund Approvals</h1>
+      <span class="pill">Synthetic Demo</span>
+      {% if mock_mode %}<span class="pill pill-mock">MOCK MODEL MODE</span>{% endif %}
+    </div>
+    <div class="row">
+      <span class="meta" style="margin:0;">Approver <code>{{ username }}</code></span>
+      <form method="post" action="/approver/logout" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary">Log out</button>
+      </form>
+    </div>
+  </header>
+
+  {% if mock_mode %}<div class="banner banner-mock">MOCK MODEL MODE — No live API calls are made</div>{% endif %}
   {% if banner %}<div class="banner banner-info">{{ banner }}</div>{% endif %}
   {% if error %}<div class="banner banner-err">{{ error }}</div>{% endif %}
 
   <div class="card">
-    <h2>Pending Refund Approvals</h2>
+    <h2>Pending approvals ({{ pending|length }})</h2>
     {% if pending %}
       <table>
-        <thead><tr><th>Refund ID</th><th>Customer / Order / Item</th><th>Requested (BRL / INR)</th><th>Reason</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Order</th><th>Amount</th><th>Why it needs review</th><th>Decision</th></tr></thead>
         <tbody>
           {% for r in pending %}
-          <tr>
-            <td><code>{{ r.refund_id }}</code></td>
-            <td><code>{{ r.customer_unique_id }}</code><br><code>{{ r.order_id }}</code> / item {{ r.order_item_id }}</td>
-            <td>Item: BRL {{ r.requested_amount_brl }}<br>Freight: BRL {{ r.requested_freight_brl }}<br><strong>Total: INR {{ r.requested_amount_inr }}</strong></td>
-            <td><code>{{ r.reason_code }}</code>{% if r.is_damaged %}<br>Damaged claim{% endif %}{% if r.claim_freight %}<br>Freight claimed{% endif %}</td>
+          <tr data-refund-id="{{ r.refund_id }}">
+            <td><strong>{{ r.order_id[:8] }}…</strong> · Item {{ r.order_item_id }}<br><span class="meta">Account {{ r.customer_unique_id[:8] }}…</span></td>
+            <td>Item: R${{ r.requested_amount_brl }}<br>Shipping: R${{ r.requested_freight_brl }}<br><strong>Total: INR {{ r.requested_amount_inr }}</strong></td>
+            <td>{{ r.reason_code | human_reason }}{% if r.is_damaged %}<br><span class="meta">Item reported damaged</span>{% endif %}{% if r.claim_freight %}<br><span class="meta">Shipping refund requested</span>{% endif %}</td>
             <td>
-              <form method="post" action="/approver/decision" style="margin-bottom:4px;">
+              <form method="post" action="/approver/decision" style="margin-bottom:6px;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="refund_id" value="{{ r.refund_id }}">
                 <input type="hidden" name="decision" value="approve">
                 <button type="submit">Approve</button>
               </form>
-              <form method="post" action="/approver/decision" style="margin-bottom:4px;">
+              <form method="post" action="/approver/decision" style="margin-bottom:6px;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="refund_id" value="{{ r.refund_id }}">
                 <input type="hidden" name="decision" value="approve_without_freight">
-                <button type="submit" class="warn">Approve w/o Freight</button>
+                <button type="submit" class="warn">Approve w/o shipping</button>
               </form>
               <form method="post" action="/approver/decision" class="row">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -222,6 +564,11 @@ _TEMPLATES = {
       <p class="meta">No refunds currently waiting for human approval.</p>
     {% endif %}
   </div>
+
+  <footer>
+    <span>SYNTHETIC DEMO · Reference date: <strong>DEMO_TODAY={{ demo_today }}</strong> · Static FX rate: <code>BRL_TO_INR_RATE={{ fx_rate }}</code></span>
+    <span><a href="/customer">Customer chat</a></span>
+  </footer>
 </body>
 </html>""",
 }
@@ -230,6 +577,8 @@ ENV = Environment(
     loader=DictLoader(_TEMPLATES),
     autoescape=select_autoescape(["html"]),
 )
+ENV.filters["fmt_md"] = format_safe_markdown
+ENV.filters["human_reason"] = human_reason
 
 
 def render(template_name: str, **context: object) -> str:

@@ -198,7 +198,7 @@ def test_customer_auth_csrf_xss_picker_confirm_and_appeal(tmp_path: Path) -> Non
         },
     )
     assert ok_rej.status_code == 200
-    assert "rejected" in ok_rej.text
+    assert "Rejected" in ok_rej.text
 
     # Second decision on finalized refund returns 409 Conflict.
     dup_dec = client.post(
@@ -245,10 +245,10 @@ def test_approver_approve_without_freight(tmp_path: Path) -> None:
         data={"refund_id": refund_id, "decision": "approve_without_freight", "csrf_token": app_csrf},
     )
     assert dec.status_code == 200
-    assert "approved_without_freight" in dec.text
+    assert "Approved (item price only, shipping excluded)" in dec.text
 
     cust_after = client.get("/customer")
-    assert "approved_without_freight" in cust_after.text
+    assert "Approved (item price only, shipping excluded)" in cust_after.text
     assert "1600.0" in cust_after.text
 
 
@@ -267,7 +267,7 @@ def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
         },
     )
     assert prev.status_code == 200
-    assert "BRL 0.00" in prev.text
+    assert "R$0.00" in prev.text
     assert "INR 1600.00" in prev.text
     assert "excluded" in prev.text.lower()
     assert "damaged" in prev.text.lower()
@@ -275,6 +275,42 @@ def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
     preview_id = re.search(r'name="preview_id"\s+value="([^"]+)"', prev.text).group(1)  # type: ignore[union-attr]
     conf = client.post("/customer/refund/confirm", data={"preview_id": preview_id, "csrf_token": csrf})
     assert conf.status_code == 200
-    assert "approved" in conf.text
+    assert "Approved" in conf.text
     assert "INR 1600.00" in conf.text
-    assert "freight `BRL 0.00`" in conf.text
+
+
+def test_ui_duplicate_chat_turn_id_safe_markdown_tabs_and_plain_reasons(tmp_path: Path) -> None:
+    from support_system.ui.templates import format_safe_markdown, human_reason
+
+    # Safe markdown renders **bold** and `code` while escaping raw HTML.
+    rendered = str(format_safe_markdown("Use **Confirm** for `ord_1` <script>alert(1)</script>"))
+    assert "<strong>Confirm</strong>" in rendered
+    assert "<code>ord_1</code>" in rendered
+    assert "<script>alert(1)</script>" not in rendered
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+
+    # Plain-English reason mapping replaces internal codes.
+    assert "already approved" in human_reason("duplicate_refund").lower()
+    assert "_" not in human_reason("duplicate_refund")
+
+    client, _, _ = _setup_app(tmp_path)
+    home = client.post("/customer/login", data={"customer_unique_id": "uid_alice"})
+    csrf = _extract_csrf(home.text)
+    turn_m = re.search(r'name="turn_id"\s+value="([^"]+)"', home.text)
+    assert turn_m
+    turn_id = turn_m.group(1)
+
+    # Tabs, short order label, disabled-on-submit button, and footer present.
+    assert "Request refund" in home.text
+    assert "My refunds" in home.text
+    assert "Order ord_a1… · Housewares · R$100 · delivered 15 Aug" in home.text
+    assert "btn.disabled = true" in home.text
+    assert "<footer>" in home.text
+
+    # Submit the same turn_id twice -> only ONE user bubble is appended (no duplicate answer).
+    r1 = client.post("/customer/chat", data={"message": "What is the policy?", "csrf_token": csrf, "turn_id": turn_id})
+    r2 = client.post("/customer/chat", data={"message": "What is the policy?", "csrf_token": csrf, "turn_id": turn_id})
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r2.text.count("What is the policy?") == 1
+    assert r2.text.count('class="bubble bubble-user"') == 1
+    assert r2.text.count('class="bubble bubble-bot"') == 1

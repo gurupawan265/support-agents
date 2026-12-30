@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -9,18 +10,45 @@ from typing import Any
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from support_system.agents.refund import (
-    format_refund_denied_message,
-    format_refund_preview_message,
-)
 from support_system.agents.workflow import SupportWorkflow
 from support_system.auth import CustomerAuthError, login_customer
 from support_system.config import Settings
 from support_system.rules.refund_rules import RefundPreview, create_refund_preview
 from support_system.ui.security import CustomerUIState, UISessionStore, verify_csrf
-from support_system.ui.templates import render
+from support_system.ui.templates import human_reason, render
 
 CUSTOMER_COOKIE = "customer_session"
+
+
+def _fmt_short_date(iso_date: str | None) -> str:
+    if not iso_date:
+        return "not delivered"
+    try:
+        d = date.fromisoformat(iso_date[:10])
+        return d.strftime("%d %b").lstrip("0")
+    except ValueError:
+        return iso_date[:10]
+
+
+def _fmt_brl_short(val: Any) -> str:
+    try:
+        num = float(val)
+        return f"{int(num)}" if num.is_integer() else f"{num:.2f}"
+    except (TypeError, ValueError):
+        return str(val)
+
+
+def _short_order_label(item: dict[str, Any]) -> str:
+    short_id = str(item["order_id"])[:8] + "…"
+    cat_raw = (item.get("category_en") or "").strip()
+    cat = cat_raw.replace("_", " ").capitalize() if cat_raw else "No category"
+    price = f"R${_fmt_brl_short(item['price'])}"
+    status = str(item.get("order_status") or "")
+    if status == "delivered":
+        when = f"delivered {_fmt_short_date(item.get('delivered_date'))}"
+    else:
+        when = status.replace("_", " ")
+    return f"Order {short_id} · {cat} · {price} · {when}"
 
 
 def _load_customer_order_items(store_db_path: Path, customer_ids: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -47,7 +75,10 @@ def _load_customer_order_items(store_db_path: Path, customer_ids: tuple[str, ...
             """,
             customer_ids,
         ).fetchall()
-        return [dict(r) for r in rows]
+        result = [dict(r) for r in rows]
+        for r in result:
+            r["short_label"] = _short_order_label(r)
+        return result
     finally:
         conn.close()
 
@@ -96,11 +127,14 @@ def build_customer_router(
             fx_rate=settings.brl_to_inr_rate,
             customer_unique_id=state.session.customer_unique_id,
             csrf_token=state.csrf_token,
+            turn_id=state.next_turn_id,
+            active_tab=state.active_tab,
             chat_history=state.chat_history,
             order_items=items,
             refunds=refunds,
             active_preview_id=state.active_preview_id,
             last_preview_text=state.last_preview_text,
+            preview_card=state.last_preview_card,
             banner=state.last_banner,
         )
         return HTMLResponse(html)
@@ -149,30 +183,38 @@ def build_customer_router(
         resp.delete_cookie(CUSTOMER_COOKIE)
         return resp
 
-    @router.post("/chat", response_class=HTMLResponse)
+    @router.post("/chat")
     async def customer_chat(
         request: Request,
         message: str = Form(...),
         csrf_token: str = Form(...),
-    ) -> HTMLResponse:
+        turn_id: str = Form(""),
+    ) -> RedirectResponse:
         state = _require_state(request, csrf_token)
+        # Guard against double-click / browser refresh resubmissions (PRG + one-time turn_id).
+        if not state.consume_turn_id(turn_id):
+            state.active_tab = "chat"
+            return RedirectResponse(url="/customer", status_code=303)
+
         state.chat_history.append({"role": "user", "text": message})
         res = await workflow.handle_message(session=state.session, user_message=message)
         state.chat_history.append({"role": "assistant", "text": res.answer})
         if res.preview_id:
             state.active_preview_id = res.preview_id
             state.last_preview_text = res.answer
-        state.last_banner = f"Route: {res.route} · Model calls: {res.model_calls}"
-        return _render_home(state)
+            state.last_preview_card = None
+        state.active_tab = "chat"
+        state.last_banner = f"Answered ({res.model_calls} model call{'s' if res.model_calls != 1 else ''})."
+        return RedirectResponse(url="/customer", status_code=303)
 
-    @router.post("/refund/preview", response_class=HTMLResponse)
+    @router.post("/refund/preview")
     def customer_refund_preview(
         request: Request,
         order_item_key: str = Form(...),
         is_damaged: str = Form("0"),
         claim_freight: str = Form("0"),
         csrf_token: str = Form(...),
-    ) -> HTMLResponse:
+    ) -> RedirectResponse:
         # Picker goes STRAIGHT to plain-Python preview (0 model calls!).
         state = _require_state(request, csrf_token)
         try:
@@ -193,38 +235,70 @@ def build_customer_router(
             is_damaged=(is_damaged == "1"),
             claim_freight=(claim_freight == "1"),
         )
+        state.active_tab = "refund"
         if isinstance(outcome, RefundPreview):
+            ev = outcome.evaluation
             state.active_preview_id = outcome.preview_id
-            state.last_preview_text = format_refund_preview_message(outcome)
-            state.last_banner = "Refund preview created via picker (0 model calls)."
+            state.last_preview_text = None
+            state.last_preview_card = {
+                "title": "Refund preview (not saved yet)",
+                "order_short": f"Order {ev.order_id[:8]}… · Item {ev.order_item_id}",
+                "status": ev.status,
+                "show_amounts": True,
+                "price_brl": f"{ev.requested_amount_brl:.2f}",
+                "freight_brl": f"{ev.requested_freight_brl:.2f}",
+                "total_inr": f"{ev.requested_amount_inr:.2f}",
+                "outcome_label": (
+                    "Auto-approved on confirm"
+                    if ev.status == "approved"
+                    else "Needs human review"
+                ),
+                "explanation": human_reason(ev.reason_code),
+                "freight_note": (
+                    "Shipping was excluded because shipping refunds apply only to damaged items."
+                    if (ev.claim_freight and not ev.is_damaged)
+                    else None
+                ),
+            }
+            state.last_banner = "Refund preview ready (0 model calls)."
         else:
             state.active_preview_id = None
-            state.last_preview_text = format_refund_denied_message(outcome)
-            state.last_banner = f"Refund denied ({outcome.reason_code}, 0 model calls)."
-        return _render_home(state)
+            state.last_preview_text = None
+            state.last_preview_card = {
+                "title": "Refund not eligible",
+                "order_short": f"Order {outcome.order_id[:8]}… · Item {outcome.order_item_id}",
+                "status": outcome.status,
+                "show_amounts": False,
+                "outcome_label": "Not eligible",
+                "explanation": human_reason(outcome.reason_code),
+                "freight_note": None,
+            }
+            state.last_banner = "Refund check finished (0 model calls)."
+        return RedirectResponse(url="/customer", status_code=303)
 
-    @router.post("/refund/confirm", response_class=HTMLResponse)
+    @router.post("/refund/confirm")
     def customer_refund_confirm(
         request: Request,
         preview_id: str = Form(...),
         csrf_token: str = Form(...),
-    ) -> HTMLResponse:
+    ) -> RedirectResponse:
         state = _require_state(request, csrf_token)
         res = workflow.confirm_refund(session=state.session, preview_id=preview_id)
         state.active_preview_id = None
         state.last_preview_text = res.answer
+        state.last_preview_card = None
         state.chat_history.append({"role": "assistant", "text": res.answer})
+        state.active_tab = "history"
         state.last_banner = "Refund confirm processed directly (0 model calls)."
-        return _render_home(state)
+        return RedirectResponse(url="/customer", status_code=303)
 
-    @router.post("/appeal", response_class=HTMLResponse)
+    @router.post("/appeal")
     async def customer_appeal(
         request: Request,
         refund_id: str = Form(...),
         csrf_token: str = Form(...),
-    ) -> HTMLResponse:
+    ) -> RedirectResponse:
         state = _require_state(request, csrf_token)
-        # Verify refund belongs to this customer before appealing.
         refunds = _load_customer_refunds(refunds_db_path, state.session.customer_unique_id)
         match = next((r for r in refunds if r["refund_id"] == refund_id and r["status"] == "rejected"), None)
         if match is None:
@@ -243,7 +317,8 @@ def build_customer_router(
             else "Our escalation service is currently unavailable. No ticket was created. Please try again shortly."
         )
         state.chat_history.append({"role": "assistant", "text": reply})
+        state.active_tab = "chat"
         state.last_banner = "Appeal processed."
-        return _render_home(state)
+        return RedirectResponse(url="/customer", status_code=303)
 
     return router

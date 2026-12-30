@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from support_system.rules.refund_rules import ConflictError, apply_approver_decision
 from support_system.ui.security import ApproverUIState, UISessionStore, verify_csrf, verify_password
-from support_system.ui.templates import render
+from support_system.ui.templates import human_reason, render
 
 APPROVER_COOKIE = "approver_session"
 
@@ -62,6 +63,8 @@ def build_approver_router(
             render(
                 "approver.html",
                 mock_mode=mock_mode,
+                demo_today=os.getenv("DEMO_TODAY", "2018-09-01"),
+                fx_rate=os.getenv("BRL_TO_INR_RATE", "16.0"),
                 username=state.username,
                 csrf_token=state.csrf_token,
                 pending=pending,
@@ -137,7 +140,7 @@ def build_approver_router(
             )
             return _render_dashboard(
                 state,
-                banner=f"Updated {rec.refund_id} to status '{rec.status}'.",
+                banner=f"Updated {rec.refund_id}: {human_reason(rec.status)}.",
             )
         except ConflictError as exc:
             return _render_dashboard(state, error=str(exc), status_code=409)

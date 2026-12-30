@@ -42,7 +42,22 @@ class CustomerUIState:
     chat_history: list[dict[str, str]] = field(default_factory=list)
     active_preview_id: str | None = None
     last_preview_text: str | None = None
+    last_preview_card: dict[str, Any] | None = None
     last_banner: str | None = None
+    active_tab: str = "chat"
+    next_turn_id: str = field(default_factory=lambda: secrets.token_urlsafe(12))
+    processed_turn_ids: set[str] = field(default_factory=set)
+
+    def consume_turn_id(self, turn_id: str | None) -> bool:
+        """Return True the first time a `turn_id` is submitted, False on replay/double-submit."""
+        if not turn_id:
+            return True
+        if turn_id in self.processed_turn_ids:
+            return False
+        self.processed_turn_ids.add(turn_id)
+        if turn_id == self.next_turn_id:
+            self.next_turn_id = secrets.token_urlsafe(12)
+        return True
 
 
 @dataclass
