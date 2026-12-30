@@ -250,3 +250,31 @@ def test_approver_approve_without_freight(tmp_path: Path) -> None:
     cust_after = client.get("/customer")
     assert "approved_without_freight" in cust_after.text
     assert "1600.0" in cust_after.text
+
+
+def test_ui_picker_excludes_freight_when_not_damaged(tmp_path: Path) -> None:
+    client, _, _ = _setup_app(tmp_path)
+    home = client.post("/customer/login", data={"customer_unique_id": "uid_alice"})
+    csrf = _extract_csrf(home.text)
+
+    prev = client.post(
+        "/customer/refund/preview",
+        data={
+            "order_item_key": "ord_a1|1",
+            "is_damaged": "0",
+            "claim_freight": "1",
+            "csrf_token": csrf,
+        },
+    )
+    assert prev.status_code == 200
+    assert "BRL 0.00" in prev.text
+    assert "INR 1600.00" in prev.text
+    assert "excluded" in prev.text.lower()
+    assert "damaged" in prev.text.lower()
+
+    preview_id = re.search(r'name="preview_id"\s+value="([^"]+)"', prev.text).group(1)  # type: ignore[union-attr]
+    conf = client.post("/customer/refund/confirm", data={"preview_id": preview_id, "csrf_token": csrf})
+    assert conf.status_code == 200
+    assert "approved" in conf.text
+    assert "INR 1600.00" in conf.text
+    assert "freight `BRL 0.00`" in conf.text

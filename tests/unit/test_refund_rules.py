@@ -420,3 +420,73 @@ def test_two_concurrent_confirms_cumulative_threshold(tmp_path: Path) -> None:
         statuses = list(pool.map(_confirm, [p3.preview_id, p4.preview_id]))
 
     assert sorted(statuses) == ["approved", "pending_approval"]
+
+
+@pytest.mark.parametrize(
+    ("is_damaged", "claim_freight", "expect_freight", "expect_status", "expect_reason"),
+    [
+        (False, False, Decimal("0.00"), "approved", "auto_approved"),
+        (False, True, Decimal("0.00"), "approved", "auto_approved"),
+        (True, False, Decimal("0.00"), "approved", "auto_approved"),
+        (True, True, Decimal("25.00"), "pending_approval", "damage_freight_claim"),
+    ],
+)
+def test_freight_only_included_when_damaged_and_claimed_all_four_combos(
+    tmp_path: Path,
+    is_damaged: bool,
+    claim_freight: bool,
+    expect_freight: Decimal,
+    expect_status: str,
+    expect_reason: str,
+) -> None:
+    from support_system.agents.refund import format_refund_preview_message
+    import sqlite3
+
+    store_db, refunds_db = _setup_dbs(tmp_path)
+    prev = create_refund_preview(
+        store_db_path=store_db,
+        refunds_db_path=refunds_db,
+        customer_unique_id="alice",
+        order_id="ord_main",
+        order_item_id=1,
+        demo_today=DEMO_TODAY,
+        brl_to_inr_rate=FX,
+        is_damaged=is_damaged,
+        claim_freight=claim_freight,
+        now=NOW,
+    )
+    assert isinstance(prev, RefundPreview)
+    assert prev.evaluation.requested_freight_brl == expect_freight
+    assert prev.evaluation.status == expect_status
+    assert prev.evaluation.reason_code == expect_reason
+    msg = format_refund_preview_message(prev)
+    if claim_freight and not is_damaged:
+        assert "excluded" in prev.evaluation.message.lower()
+        assert "damaged" in prev.evaluation.message.lower()
+        assert "excluded" in msg.lower()
+        assert "damaged" in msg.lower()
+    else:
+        assert "freight was excluded" not in prev.evaluation.message.lower()
+
+    # Also test confirm write directly (even if a stale/tampered preview row had freight stored).
+    if claim_freight and not is_damaged:
+        conn = sqlite3.connect(refunds_db)
+        conn.execute(
+            "UPDATE refund_previews SET requested_freight_brl = 20.0 WHERE preview_id = ?",
+            (prev.preview_id,),
+        )
+        conn.commit()
+        conn.close()
+
+    rec = confirm_refund_preview(
+        store_db_path=store_db,
+        refunds_db_path=refunds_db,
+        preview_id=prev.preview_id,
+        customer_unique_id="alice",
+        now=NOW,
+    )
+    assert rec.requested_freight_brl == expect_freight
+    assert rec.status == expect_status
+    assert rec.reason_code == expect_reason
+    if expect_status == "approved":
+        assert rec.approved_freight_brl == Decimal("0.00")

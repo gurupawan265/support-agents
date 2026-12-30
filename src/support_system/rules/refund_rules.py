@@ -355,7 +355,8 @@ def evaluate_refund_eligibility(
         missing_category = (raw_cat == "" or eng_cat == "")
 
         req_price_brl = _to_decimal(item["price"])
-        req_freight_brl = _to_decimal(item["freight_value"]) if claim_freight else Decimal("0.00")
+        freight_allowed = is_damaged and claim_freight
+        req_freight_brl = _to_decimal(item["freight_value"]) if freight_allowed else Decimal("0.00")
         req_inr = brl_to_inr(req_price_brl + req_freight_brl, fx_rate)
     finally:
         store_conn.close()
@@ -386,6 +387,8 @@ def evaluate_refund_eligibility(
         cumulative_inr=cumulative_inr,
         approval_threshold_inr=threshold,
     )
+    if claim_freight and not is_damaged:
+        message = f"{message} Freight was excluded because freight can only be claimed for damaged items."
     return (
         RefundEvaluation(
             allowed=True,
@@ -533,7 +536,11 @@ def confirm_refund_preview(
         claim_freight = bool(preview["claim_freight"])
         fx_rate = Decimal(str(preview["fx_rate_used"]))
         req_price_brl = _to_decimal(preview["requested_amount_brl"])
-        req_freight_brl = _to_decimal(preview["requested_freight_brl"]) if claim_freight else Decimal("0.00")
+        req_freight_brl = (
+            _to_decimal(preview["requested_freight_brl"])
+            if (is_damaged and claim_freight)
+            else Decimal("0.00")
+        )
         req_inr = brl_to_inr(req_price_brl + req_freight_brl, fx_rate)
 
         # Check product category read-only so missing category always goes to human approval.
