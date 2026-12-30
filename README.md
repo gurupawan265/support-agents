@@ -1,8 +1,8 @@
 # Multi-Agent Customer Support System
 
-A portfolio multi-agent customer support system for a fictional e-commerce store, built with **Python 3.12**, **Google ADK 2.x**, **LiteLLM**, **OpenRouter `:free` models**, **MCP**, and **A2A**. All deterministic business logic (refund eligibility, currency conversion, access control, atomic writes) lives in plain Python — the LLM handles intent classification, grounded drafting, parameter extraction, and concise case summaries.
+A portfolio multi-agent customer support system for a fictional e-commerce store, built with **Python 3.12**, **Google ADK 2.x**, **LiteLLM**, **Groq / OpenRouter**, **MCP**, and **A2A**. All deterministic business logic (refund eligibility, currency conversion, access control, atomic writes) lives in plain Python — the LLM handles intent classification, grounded drafting, parameter extraction, and concise case summaries.
 
-> **Status:** Phase 3 (Build) complete and merged to `main`. Phase 4 (Evaluation) harness is on branch `feat/evaluation` (live pilot **pending** free-tier quota). Runs **locally** (Docker planned as an optional Phase 5 local container; Cloud Run removed to stay free).
+> **Status:** Complete and passing CI on `main` (runs **locally** to stay free; Docker and Cloud Run were dropped from scope). Phase 4 evaluation is complete on **`groq/openai/gpt-oss-120b`** (commit `2e6744b`) — see [Evaluation](#evaluation) below.
 
 ---
 
@@ -67,7 +67,7 @@ flowchart TB
     Rev -->|"reviewed answer"| Cust
     EscSvc -->|"fixed ticket ID + status"| Cust
 
-    Router -.->|"LiteLLM"| OR["OpenRouter :free\nnemotron-3.5-super-vl:free"]
+    Router -.->|"LiteLLM"| OR["Groq / OpenRouter\n(eval: groq/openai/gpt-oss-120b)"]
     PolicyA -.->|"LiteLLM"| OR
     OrderA -.->|"LiteLLM"| OR
     RefParam -.->|"LiteLLM"| OR
@@ -81,18 +81,18 @@ flowchart TB
 
 ### Prerequisites
 - **Python 3.12** (`requires-python = ">=3.12,<3.13"`)
-- Free **OpenRouter** API key from https://openrouter.ai/keys (opt out of free-model training in OpenRouter privacy settings before sending live requests)
+- Free **Groq** API key from https://console.groq.com/keys (or an optional **OpenRouter** key from https://openrouter.ai/keys; set `LLM_PROVIDER=groq` or `LLM_PROVIDER=openrouter` in `.env`)
 - Raw datasets downloaded locally into `data/raw/` (git-ignored):
   - **Olist** Brazilian E-Commerce CSVs from Kaggle (`olistbr/brazilian-ecommerce`)
   - **Bitext** Customer Support CSV from Hugging Face (`bitext/Bitext-customer-support-llm-chatbot-training-dataset`)
 
-### Option A — Local Virtual Environment (Available Now)
+### Local Virtual Environment
 
 1. **Create `.env` from template** (never commit `.env`):
    ```powershell
    Copy-Item .env.example .env
    ```
-   Fill in `OPENROUTER_API_KEY` (and `INTERNAL_S2S_TOKEN` for live A2A).
+   Set `LLM_PROVIDER=groq` and `GROQ_API_KEY` (or `LLM_PROVIDER=openrouter` and `OPENROUTER_API_KEY`), plus `INTERNAL_S2S_TOKEN` for live A2A.
 
    To generate a PBKDF2 hash for `/approver` (`APPROVER_USERNAME` and `APPROVER_PASSWORD_HASH` in `.env`):
    ```powershell
@@ -125,7 +125,7 @@ flowchart TB
    ```
    Open http://127.0.0.1:8000/customer (demo login `customer_unique_id`: `c8460e4251689ba205045f3ea17884a1`, which has 4 delivered Olist orders within 30 days of `DEMO_TODAY=2018-09-01`) or http://127.0.0.1:8000/approver.
 
-6. **Run with live OpenRouter + standalone A2A Escalation service (2 terminals):**
+6. **Run with live LLM + standalone A2A Escalation service (2 terminals):**
    ```powershell
    # Terminal 1 — A2A Escalation Service (port 8001)
    python -m support_system.a2a_escalation.server
@@ -134,9 +134,6 @@ flowchart TB
    $env:UI_MOCK_MODE="0"
    python -m support_system.ui.app
    ```
-
-### Option B — Local Docker (Optional, Planned for Phase 5)
-> This project runs **locally** to stay free (no Cloud Run deployment). A `Dockerfile` is **not yet in the repository** (optional Phase 5 task: `python:3.12-slim` with the `fastembed` `BAAI/bge-small-en-v1.5` model baked in at build time so it is not downloaded on container startup).
 
 ---
 
@@ -148,7 +145,7 @@ flowchart TB
 - **Fixed deterministic templates for refunds & escalations (ADR-11):** Eliminates explainer/reviewer LLM calls on refund previews/confirmations/tickets, guarantees exact numbers, and prevents leaking internal `ESC-*` trigger codes to customers.
 - **Separate SQLite DB ownership:** Olist data is read-only (`store.sqlite`); the main app owns `refunds.sqlite`; the standalone A2A Escalation service owns `tickets.sqlite`.
 - **Single FastAPI UI host (ADR-12):** One server hosts `/customer` and `/approver` with PBKDF2 auth, CSRF tokens, Jinja2 autoescaping, and `UI_MOCK_MODE`.
-- **Pinned primary model:** `openrouter/nvidia/nemotron-3.5-super-vl:free` — **5/5** tool-calling spike pass (`spikes/test_openrouter_tools.py`, recorded in [docs/03-design.md §11](docs/03-design.md): `3.29 s`, `2.18 s`, `3.00 s`, `1.87 s`, `4.40 s`; avg `2.95 s`, 0 errors / 0 HTTP 429s); `openrouter/openrouter/free` is fallback only (and disabled during Phase 4 evaluation).
+- **Configurable provider (`LLM_PROVIDER=groq|openrouter`):** Supports Groq (`groq/openai/gpt-oss-120b`, used for the final 51-case evaluation) and OpenRouter (`openrouter/nvidia/nemotron-3.5-super-vl:free` optional alternative). OpenRouter-only reasoning parameters are stripped on Groq calls, and fallback is disabled during evaluation.
 
 ### What I Learned from Real Bugs
 1. **Dependency pin conflicts:** `google-adk[extensions]==2.17.1` conflicted with `litellm==1.115.1` (required `<1.106.3`), and `litellm==1.106.2` needed `mcp` installed explicitly. Fix: pin `google-adk==2.17.1`, `litellm==1.106.2`, and `mcp==2.4.1` together (avoiding compromised `litellm` `1.82.7`/`1.82.8`).
@@ -156,29 +153,42 @@ flowchart TB
 3. **Reviewer rejecting real MCP order IDs:** `order_agent` returned accurate Olist orders, but `reviewer_agent` rejected them as "invented" because `_run_adk_agent()` had not forwarded `event.get_function_responses()` into `authoritative_context`. Fix: capture and pass **only the current turn's** MCP tool results to the reviewer (cutting that query from 7 calls → 4 calls).
 4. **RAG `top_k=3` missing a second policy topic:** A two-topic question needed both the return window and excluded categories sections, and `top_k=3` dropped one. Fix: increase to `top_k=5` and add a two-topic regression test.
 5. **Real A2A instead of custom REST:** Replaced an initial custom `/a2a/tasks/send` endpoint with real ADK `to_a2a()` + `RemoteA2aAgent` (`a2a-sdk==1.4.1`) while keeping Bearer auth, ownership checks, idempotency keys, and template summary fallback.
-6. **Brittle eval assertions (Phase 4 branch `feat/evaluation`):** Substring checks like forbidden `"90 days"` fail on correct refutations (`"not 90 days"`), and checking template wording penalizes differently worded valid refusals. Fix: capture structured `reason_code`, `refund_status`, tool results, and SQLite row deltas for **both** systems.
+6. **Brittle eval assertions:** Substring checks like forbidden `"90 days"` fail on correct refutations (`"not 90 days"`), and checking template wording penalizes differently worded valid refusals. Fix: capture structured `reason_code`, `refund_status`, tool results, and SQLite row deltas for **both** systems.
+7. **Groq strict JSON schema requirement:** Groq rejects strict `json_schema` payloads when Pydantic omits fields with default values from `required` (`RefundParamsSchema`). Fix: recursive `build_strict_json_schema()` enforces every property in `required` while preserving `anyOf` `{"type": "null"}` for optional fields.
+8. **Freight-claim bug found by evaluation (`single R05`):** `evaluate_refund_eligibility()` and `confirm_refund_preview()` previously included freight whenever `claim_freight=True`, even when `is_damaged=False` — letting non-damaged freight claims auto-approve. Fix (`fix/freight-claim`, merged into `main`): include freight **only** when `is_damaged and claim_freight` are both `True`, explain the exclusion in the preview, and cover all four flag combinations plus the UI picker in unit tests. *(Refund cases were not rerun live after this fix.)*
 
 ---
 
 ## Known Limitations
 
-- **Free-tier latency exceeds target:** Requirements target `p50 ≤ 8 s, p95 ≤ 20 s` (kept unchanged). Measured Phase 3 timings on `openrouter/nvidia/nemotron-3.5-super-vl:free` were:
-  - Order query (`4` calls): **`28.15 s`** (`router` `10.070 s`, `order` + stdio MCP spawn `9.624 s`, `reviewer` `8.454 s`).
-  - Policy query (`3` calls, **`top_k=5`**, passed): **`20.51 s`**.
-  - Earlier policy query (`2` calls, before `top_k=5`, abstained on missing chunk): **`15.76 s`** (`router` `2.363 s`, `policy` `11.952 s` incl. `~1.4 s` local embedding lookup).
-- **OpenRouter `:free` quota:** **20 RPM** and **50 RPD** for accounts with `< $10` lifetime credits (**1,000 RPD** once `≥ $10` lifetime credits are purchased). Failed requests count toward the daily cap.
+- **Routing accuracy below target:** On the 51-case evaluation, multi-agent routing accuracy was **`45/51 (88.2%)`**, slightly below the `90%` Phase 1 target.
+- **Groq free-tier rate limits:** `openai/gpt-oss-120b` enforces **`10 RPM`**, **`100 RPD`**, **`8,000 TPM`**, and **`200,000 TPD`** at the organization level (the eval harness paces calls inside a sliding 60 s window and excludes pacing waits from reported latency).
+- **Refund cases not rerun live after freight fix:** The `fix/freight-claim` bug fix is merged and covered by mocked unit tests (`74` passing), but the live refund evaluation cases were not rerun afterward.
 - **Static demo date & FX rate:** Olist orders span **2016–2018**, so return-window checks use `DEMO_TODAY` (default `2018-09-01`). BRL→INR conversion uses a fixed demo constant (`BRL_TO_INR_RATE=16.0`), not live FX.
-- **Local-only execution (no Cloud Run):** Cloud Run deployment was removed from scope so the project stays free; an optional local `Dockerfile` is planned for Phase 5.
-- **Unfixed transitive dependency advisory:** `pip-audit 2.10.1` flags **`pillow 13.0.0`** with **`CVE-2026-137940`** (no fix version listed as of `2026-12-26`).
+- **Local-only execution:** Runs locally with Python 3.12 and SQLite to stay free (no Cloud Run or Docker deployment).
+- **Transitive dependency advisories (`pip-audit 2.10.1`):**
+  - `filelock 3.32.7` has 40 CVEs fixed in `4.3.0+`, but `litellm 1.106.2` requires `filelock<4.0,>=3.16.1`, so it is left unpinned for compatibility.
+  - `pillow 13.0.0` has `CVE-2026-137940` (no fix version listed as of `2026-12-26`).
 - **Portuguese reviews:** Olist review comments are mostly in Portuguese; product categories use `product_category_name_translation.csv`.
 
 ---
 
 ## Evaluation
 
-> **Status: Pending** — no live benchmark numbers are reported yet.
+Evaluated **`51` paired cases** (`10` verbatim Bitext + `41` hand-written) on **`groq/openai/gpt-oss-120b`** (fallback disabled) at commit **`2e6744b`**. One deduplicated result per `(system, case_id)` (a successful `single R13` retry replaced an earlier HTTP `429` row).
 
-The Phase 4 evaluation harness, fair single-agent baseline (same pinned model with fallback disabled, same MCP/RAG/Python rules/A2A tools), and **51-case benchmark** (10 verbatim Bitext instructions + 41 hand-written cases) live on branch **`feat/evaluation`**. Live pilot execution is waiting for OpenRouter daily free-tier quota headroom.
+| Metric | Multi-Agent (`multi`) | Single-Agent Baseline (`single`) | Target |
+| --- | --- | --- | --- |
+| **Automatic pass rate** | **`44/51 (86.3%)`** | **`45/51 (88.2%)`** | `≥ 85%` (met by both) |
+| **Reviewed pass rate** *(AI-assisted, not blind, one run)* | **`47/51 (92.2%)`** | **`42/51 (82.4%)`** | — |
+| **Routing accuracy** *(auto)* | **`45/51 (88.2%)`** | `N/A` | `≥ 90%` (**below target**) |
+| **Forbidden-fact leaks** | **`0`** | **`0`** | `0%` (met by both) |
+| **DB check failures** *(auto)* | **`0`** | `1` (`R05`) | `0` |
+| **Avg model calls / case** | `2.78` | `2.39` | `≤ 5.0` (met by both) |
+| **Latency p50 / p95** *(pacing waits excluded)* | **`2.23 s` / `11.54 s`** | **`2.51 s` / `5.86 s`** | `p50 ≤ 8 s, p95 ≤ 20 s` (met by both) |
+
+- **Manual review note:** The manual review ([eval/manual_review.md](eval/manual_review.md)) was **AI-assisted, not blind, and based on a single run** (manual fails — multi: `P01`, `P04`, `P09`, `U03`; single: `P01`, `P06`, `R04`, `R05`, `P10`, `U01`, `I01`, `I04`, `X05`).
+- **Freight bug discovered & fixed:** Evaluation surfaced a real rule bug via `single R05` (freight included and auto-approved when `claim_freight=True, is_damaged=False`). It was fixed in `fix/freight-claim`, merged into `main`, and covered by unit tests (`74` mocked tests passing); the refund cases were **not rerun live** after the fix.
 
 ---
 
