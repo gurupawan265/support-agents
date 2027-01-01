@@ -71,3 +71,7 @@ temp/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Frontend
+node_modules/
+frontend/dist/
