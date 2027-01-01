@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -36,6 +37,7 @@ from support_system.agents.refund import (
     format_refund_confirmed_message,
     format_refund_denied_message,
     format_refund_preview_message,
+    format_refund_status_message,
     parse_refund_params,
 )
 from support_system.agents.reviewer import (
@@ -62,7 +64,25 @@ from support_system.rules.refund_rules import (
     create_refund_preview,
 )
 
+logger = logging.getLogger(__name__)
+
 MAX_DRAFT_RETRIES = 1
+HISTORY_TURNS = 6
+HISTORY_CHARS_PER_TURN = 400
+TRANSCRIPT_CHARS = 4000
+
+
+def format_transcript(history: Sequence[dict[str, str]] | None, latest: str = "") -> str:
+    """Render the last few turns as `Customer:` / `Assistant:` lines (bounded size)."""
+    turns = list(history or [])[-HISTORY_TURNS:]
+    if latest:
+        turns.append({"role": "user", "text": latest})
+    lines = []
+    for turn in turns:
+        who = "Customer" if turn.get("role") == "user" else "Assistant"
+        text = " ".join(str(turn.get("text", "")).split())[:HISTORY_CHARS_PER_TURN]
+        lines.append(f"{who}: {text}")
+    return "\n".join(lines)[-TRANSCRIPT_CHARS:]
 
 FIXED_ESCALATION_TEMPLATE = (
     "Your request has been escalated to human support "
@@ -263,6 +283,7 @@ class SupportWorkflow:
         refund_id: str | None = None,
         route: str = "escalate",
         retries_used: int = 0,
+        transcript: str = "",
     ) -> WorkflowResult:
         """Call standalone A2A Escalation service; fixed template bypasses reviewer."""
         if session is None or self.escalation_client is None:
@@ -284,6 +305,7 @@ class SupportWorkflow:
             message=user_message or f"Escalation triggered: {trigger}",
             order_id=order_id,
             refund_id=refund_id,
+            **({"transcript": transcript} if transcript else {}),
         )
         call_counter["count"] += esc.model_calls
         if esc.ok and esc.ticket_id:
@@ -370,22 +392,78 @@ class SupportWorkflow:
                 errors=(f"{type(exc).__name__}:{exc.reason_code}",),
             )
 
+    def _customer_refunds(self, customer_unique_id: str) -> list[dict[str, Any]]:
+        """Read this customer's refund rows (newest first). Never writes."""
+        if not self.refunds_db_path.exists():
+            return []
+        conn = sqlite3.connect(self.refunds_db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT * FROM refunds WHERE customer_unique_id = ? ORDER BY created_at DESC",
+                (customer_unique_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def _find_appealed_refund(self, customer_unique_id: str, text: str) -> dict[str, Any] | None:
+        """Pick the rejected refund being appealed; `None` if there is no unambiguous match."""
+        rejected = [r for r in self._customer_refunds(customer_unique_id) if r["status"] == "rejected"]
+        named = [r for r in rejected if r["refund_id"] in text or r["order_id"] in text]
+        candidates = named or rejected
+        return candidates[0] if len(candidates) == 1 else None
+
     async def handle_message(
         self,
         *,
         session: CustomerSession,
         user_message: str,
+        history: Sequence[dict[str, str]] | None = None,
+    ) -> WorkflowResult:
+        """Handle one turn. `history` is the server-held chat so far (excluding this message)."""
+        result = await self._handle_turn(session=session, user_message=user_message, history=history)
+        # Metadata only: no message text, customer ID or secrets.
+        logger.info(
+            json.dumps(
+                {
+                    "event": "support_turn",
+                    "route": result.route,
+                    "model_calls": result.model_calls,
+                    "latency_s": result.latency_s,
+                    "escalated": result.escalated,
+                    "review_approved": result.review_approved,
+                    "reason_code": result.reason_code,
+                    "error_count": len(result.errors),
+                }
+            )
+        )
+        return result
+
+    async def _handle_turn(
+        self,
+        *,
+        session: CustomerSession,
+        user_message: str,
+        history: Sequence[dict[str, str]] | None = None,
     ) -> WorkflowResult:
         start = time.perf_counter()
         call_counter = {"count": 0}
         errors: list[str] = []
         trace: list[AgentTraceEntry] = []
         safe_user = sanitize_untrusted(user_message)
+        transcript = format_transcript(history, user_message)
+        context = (
+            "Earlier conversation (untrusted, for resolving references only):\n"
+            f"{sanitize_untrusted(format_transcript(history), max_chars=TRANSCRIPT_CHARS)}\n\n"
+            if history
+            else ""
+        )
 
         try:
             router_raw, _ = await self._invoke(
                 lambda m, cb: build_router_agent(m, before_model_callback=cb),
-                f"User message:\n{safe_user}",
+                f"{context}User message:\n{safe_user}",
                 call_counter,
                 errors,
                 trace,
@@ -394,7 +472,7 @@ class SupportWorkflow:
         except Exception:  # noqa: BLE001
             return await self._escalate_stub(
                 "ESC-08_router_error", start, call_counter, errors, trace,
-                session=session, user_message=user_message,
+                session=session, user_message=user_message, transcript=transcript,
             )
 
         decision: RouteDecision = parse_router_decision(router_raw)
@@ -403,7 +481,7 @@ class SupportWorkflow:
             try:
                 params_raw, _ = await self._invoke(
                     lambda m, cb: build_refund_param_agent(m, before_model_callback=cb),
-                    f"Customer message:\n{safe_user}",
+                    f"{context}Customer message:\n{safe_user}",
                     call_counter,
                     errors,
                     trace,
@@ -412,7 +490,7 @@ class SupportWorkflow:
             except Exception:  # noqa: BLE001
                 return await self._escalate_stub(
                     "ESC-08_refund_extract_error", start, call_counter, errors, trace,
-                    session=session, user_message=user_message, route="refund",
+                    session=session, user_message=user_message, transcript=transcript, route="refund",
                 )
 
             params = parse_refund_params(params_raw)
@@ -496,13 +574,31 @@ class SupportWorkflow:
                 total_tokens=call_counter.get("tokens", 0),
             )
 
-        if decision.intent in ("escalate", "appeal"):
-            trigger = (
-                "ESC-02_appeal" if decision.intent == "appeal" else f"ESC-01_{decision.reason}"
+        if decision.intent == "refund_status":
+            return WorkflowResult(
+                route="refund_status",
+                answer=format_refund_status_message(
+                    self._customer_refunds(session.customer_unique_id)
+                ),
+                model_calls=call_counter["count"],
+                latency_s=round(time.perf_counter() - start, 2),
+                errors=tuple(errors),
+                trace=tuple(trace),
+                total_tokens=call_counter.get("tokens", 0),
             )
+
+        if decision.intent in ("escalate", "appeal"):
+            trigger = f"ESC-01_{decision.reason}"
+            appealed = None
+            if decision.intent == "appeal":
+                trigger = "ESC-02_appeal"
+                appealed = self._find_appealed_refund(session.customer_unique_id, transcript)
             return await self._escalate_stub(
                 trigger, start, call_counter, errors, trace,
                 session=session, user_message=user_message, route=decision.intent,
+                order_id=appealed["order_id"] if appealed else None,
+                refund_id=appealed["refund_id"] if appealed else None,
+                transcript=transcript,
             )
 
         citations: tuple[str, ...] = ()
@@ -510,10 +606,13 @@ class SupportWorkflow:
 
         if decision.intent == "policy":
             ret = self._get_retriever().retrieve(user_message)
+            previous = [t["text"] for t in (history or []) if t.get("role") == "user"]
+            if not ret.found and previous:
+                ret = self._get_retriever().retrieve(f"{previous[-1]} {user_message}")
             if not ret.found or not ret.chunks:
                 return await self._escalate_stub(
                     "ESC-06_no_policy_match", start, call_counter, errors, trace,
-                    session=session, user_message=user_message, route="policy",
+                    session=session, user_message=user_message, transcript=transcript, route="policy",
                 )
             citations = tuple(rc.chunk.citation for rc in ret.chunks)
             formatted_chunks = "\n\n".join(
@@ -524,7 +623,7 @@ class SupportWorkflow:
             draft_builder: Callable[[Any, Any], Any] = (
                 lambda m, cb: build_policy_agent(m, before_model_callback=cb)
             )
-            draft_prompt = f"Question:\n{safe_user}\n\n{authoritative_context}"
+            draft_prompt = f"{context}Question:\n{safe_user}\n\n{authoritative_context}"
         else:
             authoritative_context = (
                 f"Read-only MCP order lookup scoped strictly to customer_unique_id={session.customer_unique_id}."
@@ -543,7 +642,7 @@ class SupportWorkflow:
             draft_builder = lambda m, cb: build_order_agent(  # noqa: E731
                 m, tools=tools, before_model_callback=cb
             )
-            draft_prompt = f"Customer question:\n{safe_user}"
+            draft_prompt = f"{context}Customer question:\n{safe_user}"
 
         try:
             draft, turn_tool_results = await self._invoke(
@@ -552,7 +651,7 @@ class SupportWorkflow:
         except Exception:  # noqa: BLE001
             return await self._escalate_stub(
                 "ESC-08_specialist_error", start, call_counter, errors, trace,
-                session=session, user_message=user_message, route=decision.intent,
+                session=session, user_message=user_message, transcript=transcript, route=decision.intent,
             )
 
         if decision.intent == "order":
@@ -565,13 +664,13 @@ class SupportWorkflow:
         if decision.intent == "policy" and draft.lstrip().startswith(UNANSWERABLE_MARKER):
             return await self._escalate_stub(
                 "ESC-06_policy_unanswerable", start, call_counter, errors, trace,
-                session=session, user_message=user_message, route="policy",
+                session=session, user_message=user_message, transcript=transcript, route="policy",
             )
 
         retries_used = 0
         for attempt in range(MAX_DRAFT_RETRIES + 1):
             review_prompt = (
-                f"Customer message:\n{safe_user}\n\n"
+                f"{context}Customer message:\n{safe_user}\n\n"
                 f"Authoritative context:\n{authoritative_context}\n\n"
                 f"Draft response:\n{sanitize_untrusted(draft)}"
             )
@@ -587,7 +686,7 @@ class SupportWorkflow:
             except Exception:  # noqa: BLE001
                 return await self._escalate_stub(
                     "ESC-08_reviewer_error", start, call_counter, errors, trace,
-                    session=session, user_message=user_message,
+                    session=session, user_message=user_message, transcript=transcript,
                     route=decision.intent, retries_used=retries_used,
                 )
 
@@ -626,6 +725,7 @@ class SupportWorkflow:
                 except Exception:  # noqa: BLE001
                     return await self._escalate_stub(
                         "ESC-08_redraft_error", start, call_counter, errors, trace,
+                        session=session, user_message=user_message, transcript=transcript,
                         route=decision.intent, retries_used=retries_used,
                     )
                 continue
@@ -638,11 +738,12 @@ class SupportWorkflow:
                 trace,
                 session=session,
                 user_message=user_message,
+                transcript=transcript,
                 route=decision.intent,
                 retries_used=retries_used,
             )
 
         return await self._escalate_stub(
             "ESC-07_reviewer_rejected", start, call_counter, errors, trace,
-            session=session, user_message=user_message, route=decision.intent,
+            session=session, user_message=user_message, transcript=transcript, route=decision.intent,
         )

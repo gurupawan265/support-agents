@@ -39,7 +39,7 @@ def verify_csrf(expected: str | None, provided: str | None) -> bool:
 class CustomerUIState:
     session: CustomerSession
     csrf_token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
-    chat_history: list[dict[str, str]] = field(default_factory=list)
+    chat_history: list[dict[str, Any]] = field(default_factory=list)
     active_preview_id: str | None = None
     last_preview_text: str | None = None
     last_preview_card: dict[str, Any] | None = None
@@ -106,7 +106,10 @@ def make_mock_agent_runner() -> Any:
 
     def _mock_runner(agent: Any, prompt: str) -> str:
         if agent.name == "router_agent":
-            low = prompt.lower()
+            # Keyword-match the latest message only, not the earlier conversation.
+            low = prompt.rsplit("User message:", 1)[-1].lower()
+            if "refund" in low and any(w in low for w in ("status", "where", "progress")):
+                return '{"intent": "refund_status", "confidence": 0.99, "reason": "mock_status"}'
             if "refund" in low:
                 return '{"intent": "refund", "confidence": 0.99, "reason": "mock_refund"}'
             if "order" in low or "track" in low or "status" in low:

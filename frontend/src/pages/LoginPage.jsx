@@ -5,8 +5,10 @@ import { Button } from '../components/Button.jsx';
 import { Card } from '../components/Card.jsx';
 import { DemoBanner } from '../components/DemoBanner.jsx';
 
+const DEMO_CUSTOMER_ID = 'c8460e4251689ba205045f3ea17884a1';
+
 export function LoginPage() {
-  const [accountId, setAccountId] = useState('');
+  const [customerId, setCustomerId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const navigate = useNavigate();
@@ -20,47 +22,67 @@ export function LoginPage() {
         method: 'POST',
         scope: 'customer',
         skipAuthRedirect: true,
-        body: { customer_unique_id: accountId.trim() },
+        body: { customer_unique_id: customerId.trim() },
       });
       navigate('/chat', { replace: true });
     } catch (err) {
-      setError(err?.message || 'Unable to sign in. Please check your account ID.');
+      setError(err?.message || 'Unable to log in. Please check your Customer ID.');
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <main className="main-content" style={{ maxWidth: '480px', paddingTop: '48px' }}>
+    <main className="main-content" style={{ maxWidth: '460px', paddingTop: '56px' }}>
       <DemoBanner />
       <Card
-        title="Customer sign in"
-        subtitle="Sign in with a demo account ID. Your session stays in an HttpOnly cookie."
+        title="Customer login"
+        subtitle="Sign in with a demo Customer ID. Sessions stay in HttpOnly cookies."
       >
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          {error && (
-            <div className="status-badge status-danger" role="alert" style={{ borderRadius: '10px', padding: '10px 12px', whiteSpace: 'normal' }}>
-              {error}
-            </div>
-          )}
           <div className="field">
-            <label htmlFor="customer-account-id">Account ID</label>
+            <label htmlFor="customer-id-input">Customer ID</label>
             <input
-              id="customer-account-id"
+              id="customer-id-input"
               name="customer_unique_id"
               type="text"
-              value={accountId}
-              onChange={(event) => setAccountId(event.target.value)}
-              placeholder="Enter demo account ID"
+              value={customerId}
+              onChange={(event) => setCustomerId(event.target.value)}
+              placeholder="Enter Customer ID"
               autoComplete="off"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? 'customer-login-error' : undefined}
               required
             />
+            {error && (
+              <p
+                id="customer-login-error"
+                role="alert"
+                style={{ fontSize: '13px', color: 'var(--color-danger-text)' }}
+              >
+                {error}
+              </p>
+            )}
           </div>
-          <Button type="submit" block disabled={submitting}>
-            {submitting ? 'Signing in...' : 'Sign in'}
-          </Button>
+
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <Button type="submit" disabled={submitting} style={{ flex: 1 }}>
+              {submitting ? 'Logging in...' : 'Log in'}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => {
+                setCustomerId(DEMO_CUSTOMER_ID);
+                setError('');
+              }}
+            >
+              Use demo ID
+            </Button>
+          </div>
+
           <p style={{ fontSize: '13px', color: 'var(--color-muted)', textAlign: 'center' }}>
-            Staff member? <Link to="/approver/login">Go to approver sign in</Link>
+            Staff reviewer? <Link to="/approver/login">Approver login</Link>
           </p>
         </form>
       </Card>

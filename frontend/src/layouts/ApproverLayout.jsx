@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
-import { LogOut, Menu, ShieldCheck, X } from 'lucide-react';
+import { LifeBuoy, LogOut, Menu, ShieldCheck, X } from 'lucide-react';
 import { apiRequest, clearCsrfToken } from '../api/client.js';
 import { DemoBanner } from '../components/DemoBanner.jsx';
 
@@ -50,13 +50,17 @@ export function ApproverLayout({ session, children }) {
       <aside className={`sidebar${drawerOpen ? ' open' : ''}`} aria-label="Approver navigation">
         <div className="sidebar-brand">
           <span className="sidebar-title">Approver console</span>
-          <span className="sidebar-subtitle">Refund review queue</span>
+          <span className="sidebar-subtitle">Refunds and tickets</span>
         </div>
 
         <nav className="sidebar-nav">
           <NavLink to="/approver" end className="nav-link" onClick={() => setDrawerOpen(false)}>
             <ShieldCheck size={18} aria-hidden="true" />
             <span>Pending refunds</span>
+          </NavLink>
+          <NavLink to="/approver/tickets" className="nav-link" onClick={() => setDrawerOpen(false)}>
+            <LifeBuoy size={18} aria-hidden="true" />
+            <span>Support tickets</span>
           </NavLink>
         </nav>
 

@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from support_system.a2a_escalation.tickets_client import TicketServiceClient, TicketServiceError
 from support_system.agents.workflow import SupportWorkflow
 from support_system.auth import CustomerAuthError, login_customer
 from support_system.config import Settings
@@ -81,6 +82,29 @@ class ApproverDecisionRequest(_StrictModel):
     rejection_reason: str = Field("", max_length=500)
 
 
+class CloseTicketPayload(_StrictModel):
+    resolution_note: str = Field(..., min_length=1, max_length=500)
+
+
+_TRIGGER_LABELS: dict[str, str] = {
+    "ESC-01": "Customer escalation",
+    "ESC-02": "Refund appeal",
+    "ESC-06": "Policy question not covered",
+    "ESC-07": "Response needed review",
+    "ESC-08": "Assistant error",
+}
+
+
+def _sanitize_ticket(row: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal `ESC-*` trigger codes before sending ticket rows to the browser."""
+    raw_trigger = str(row.get("trigger_code") or "")
+    prefix = raw_trigger.split("_", 1)[0].upper()
+    label = _TRIGGER_LABELS.get(prefix, "Escalated request")
+    cleaned = {k: v for k, v in row.items() if k != "trigger_code"}
+    cleaned["trigger_label"] = label
+    return cleaned
+
+
 def _csrf_header(request: Request) -> str | None:
     return request.headers.get("X-CSRF-Token")
 
@@ -124,7 +148,12 @@ def build_api_router(
     approver_username: str | None,
     approver_password_hash: str | None,
     mock_mode: bool,
+    tickets: TicketServiceClient | None = None,
 ) -> APIRouter:
+    ticket_client = tickets or TicketServiceClient(
+        base_url=settings.escalation_a2a_url,
+        s2s_token=settings.internal_s2s_token.get_secret_value(),
+    )
     router = APIRouter(prefix="/api")
 
     def _require_customer(request: Request, *, check_csrf: bool = False) -> CustomerUIState:
@@ -199,9 +228,12 @@ def build_api_router(
                 "duplicate": True,
             }
 
+        history = list(state.chat_history)
         state.chat_history.append({"role": "user", "text": message})
         try:
-            res = await workflow.handle_message(session=state.session, user_message=message)
+            res = await workflow.handle_message(
+                session=state.session, user_message=message, history=history
+            )
         except Exception:  # noqa: BLE001 — never leak raw exceptions or traces
             logger.exception("Customer chat workflow failed")
             return JSONResponse(
@@ -209,13 +241,22 @@ def build_api_router(
                 content={"detail": "Unable to process your message right now. Please try again."},
             )  # type: ignore[return-value]
 
-        state.chat_history.append({"role": "assistant", "text": res.answer})
+        out = sanitize_chat_result(res, state.next_turn_id)
+        state.chat_history.append(
+            {
+                "role": "assistant",
+                "text": res.answer,
+                "citations": out["citations"],
+                "escalated": out["escalated"],
+                "ticket_id": out["ticket_id"],
+                "preview_id": out["preview_id"],
+            }
+        )
         if res.preview_id:
             state.active_preview_id = res.preview_id
             state.last_preview_text = res.answer
             state.last_preview_card = None
         state.active_tab = "chat"
-        out = sanitize_chat_result(res, state.next_turn_id)
         if turn_id:
             state.chat_turn_cache[turn_id] = out
         return out
@@ -354,5 +395,28 @@ def build_api_router(
             )
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/approver/tickets")
+    async def api_approver_tickets(
+        request: Request, status: str = Query("open", pattern="^(open|closed)$")
+    ) -> dict[str, Any]:
+        _require_approver(request)
+        try:
+            rows = await ticket_client.list_tickets(status)
+            return {"tickets": [_sanitize_ticket(r) for r in rows]}
+        except TicketServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @router.post("/approver/tickets/{ticket_id}/close")
+    async def api_approver_close_ticket(
+        request: Request, ticket_id: str, payload: CloseTicketPayload
+    ) -> dict[str, Any]:
+        state = _require_approver(request, check_csrf=True)
+        try:
+            return await ticket_client.close_ticket(
+                ticket_id, closed_by=state.username, resolution_note=payload.resolution_note
+            )
+        except TicketServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     return router

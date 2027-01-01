@@ -22,7 +22,11 @@ CREATE TABLE IF NOT EXISTS tickets (
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
     is_synthetic INTEGER NOT NULL DEFAULT 1 CHECK (is_synthetic = 1),
     source TEXT NOT NULL DEFAULT 'synthetic' CHECK (source = 'synthetic'),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    transcript TEXT,
+    resolution_note TEXT,
+    closed_by TEXT,
+    closed_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tickets_customer ON tickets (customer_unique_id);
@@ -54,6 +58,9 @@ def init_tickets_db(db_path: Path = DEFAULT_TICKETS_DB_PATH) -> Path:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(tickets)").fetchall()}
         if "idempotency_key" not in cols:
             conn.execute("ALTER TABLE tickets ADD COLUMN idempotency_key TEXT")
+        for column in ("transcript", "resolution_note", "closed_by", "closed_at"):
+            if column not in cols:
+                conn.execute(f"ALTER TABLE tickets ADD COLUMN {column} TEXT")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_idempotency ON tickets (idempotency_key)"
         )
@@ -90,6 +97,7 @@ def create_ticket_idempotent(
     order_id: str | None = None,
     refund_id: str | None = None,
     now: datetime | None = None,
+    transcript: str | None = None,
 ) -> TicketRecord:
     """Atomically create a ticket, or return the existing one if `idempotency_key` was already used."""
     created_at = (now or datetime.now(timezone.utc)).isoformat()
@@ -111,8 +119,8 @@ def create_ticket_idempotent(
             """
             INSERT INTO tickets (
                 ticket_id, idempotency_key, customer_unique_id, order_id, refund_id,
-                trigger_code, summary, status, is_synthetic, source, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 1, 'synthetic', ?)
+                trigger_code, summary, status, is_synthetic, source, created_at, transcript
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 1, 'synthetic', ?, ?)
             """,
             (
                 ticket_id,
@@ -123,6 +131,7 @@ def create_ticket_idempotent(
                 trigger_code,
                 summary.strip()[:1000],
                 created_at,
+                transcript,
             ),
         )
         row = conn.execute("SELECT * FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
@@ -132,5 +141,40 @@ def create_ticket_idempotent(
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    finally:
+        conn.close()
+
+
+def list_tickets(db_path: Path, *, status: str = "open", limit: int = 100) -> list[dict[str, object]]:
+    """Return tickets for the staff queue, oldest first."""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """
+            SELECT ticket_id, order_id, refund_id, trigger_code, summary, status, created_at,
+                   transcript, resolution_note, closed_by, closed_at
+            FROM tickets WHERE status = ? ORDER BY created_at ASC LIMIT ?
+            """,
+            (status, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def close_ticket(db_path: Path, *, ticket_id: str, closed_by: str, resolution_note: str) -> bool:
+    """Close an open ticket once; return `False` if it is missing or already closed."""
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        with conn:
+            cur = conn.execute(
+                """
+                UPDATE tickets SET status = 'closed', closed_by = ?, resolution_note = ?, closed_at = ?
+                WHERE ticket_id = ? AND status = 'open'
+                """,
+                (closed_by, resolution_note, datetime.now(timezone.utc).isoformat(), ticket_id),
+            )
+        return cur.rowcount == 1
     finally:
         conn.close()

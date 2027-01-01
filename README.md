@@ -18,14 +18,37 @@ Single-prompt support chatbots frequently hallucinate order details, invent stor
 
 ---
 
+## Conversation and Human Handoff
+
+- **Conversation memory:** the last 6 turns are passed (as untrusted data) to routing, refund extraction and drafting, so follow-ups such as "item 1" work. Refund rules and Confirm are unchanged.
+- **Refund status:** "where is my refund?" is answered from the customer's own rows with a fixed template (router call only).
+- **Appeals from chat:** linked to the rejected refund when there is exactly one match.
+- **Staff ticket queue:** tickets carry the recent conversation; a signed-in approver can read and close them at `/app/approver/tickets`. The escalation service remains the only owner of `tickets.sqlite`.
+- **Structured turn logs:** route, model calls, latency and outcome, with no message text or customer ID.
+- **React UI** at `/app`: chat, refund request, refund history and appeal, approvals, and tickets.
+
+To use the React UI, build it once and start both services:
+
+```powershell
+cd frontend; npm ci; npm run build; cd ..
+python -m support_system.a2a_escalation.server   # terminal 1 (needs an API key in .env)
+python -m support_system.ui.app                  # terminal 2, then open http://127.0.0.1:8000/app
+```
+
+The ticket screen and escalations need the escalation service running, including in mock mode.
+
+> The evaluation below was run at commit `2e6744b`, **before** these changes (the router now has a sixth intent). Rerun it before quoting the numbers for the current code.
+
+---
+
 ## Key Features
 
 - **Customer & Approver Web UI (`FastAPI` + `Jinja2`, `autoescape=True`):**
   - `/customer`: simulated `customer_unique_id` login, chat, order/item refund picker (skips LLM extraction, 0 model calls), one-time **Confirm** button, visible `DEMO_TODAY` / synthetic labels, and appeal escalation button.
   - `/approver`: separate PBKDF2-authenticated login, pending refund queue, **Approve**, **Approve without freight**, and **Reject** (with required reason).
   - **`UI_MOCK_MODE=1`:** run and test the entire UI locally with zero API calls (clearly labelled on screen).
-- **Six Specialized Flows / Agents:**
-  1. **Router** (`router_agent`) — strict JSON intent classification (`policy`, `order`, `refund`, `escalate`, `appeal`).
+- **Six Specialized Flows / Agents** (coordinated by a Python orchestrator, `agents/workflow.py`):
+  1. **Router** (`router_agent`) — strict JSON intent classification (`policy`, `order`, `refund`, `refund_status`, `escalate`, `appeal`).
   2. **Policy (RAG)** (`policy_agent`) — answers strictly from retrieved synthetic policy chunks (`EmbeddingRetriever`, `fastembed` `BAAI/bge-small-en-v1.5`, `top_k=5`) with section citations; abstains when ungrounded.
   3. **Order** (`order_agent`) — queries read-only Olist tables via a **stdio MCP server** (`mcp==2.4.1`) with **zero identity parameters** in LLM tool schemas.
   4. **Refund workflow** (`refund_param_agent` + plain Python `refund_rules.py`) — LLM extracts parameters only; plain Python validates ownership, 30-day window (`DEMO_TODAY`), excluded categories, missing category (→ human review), duplicates, rejected items (appeal only), damage-claim freight (→ human review), and cumulative `INR 5,000` threshold. Fixed Python templates render previews/outcomes (**0** explainer/reviewer calls; **0** calls on Confirm).
@@ -161,6 +184,9 @@ flowchart TB
 
 ## Known Limitations
 
+- **Memory is per login session** and held in process memory; it is lost on restart.
+- **No automatic retry with backoff** on model errors; a failed call uses the fallback model if configured, otherwise escalates.
+- **No multi-turn evaluation cases yet.**
 - **Routing accuracy below target:** On the 51-case evaluation, multi-agent routing accuracy was **`45/51 (88.2%)`**, slightly below the `90%` Phase 1 target.
 - **Groq free-tier rate limits:** `openai/gpt-oss-120b` enforces **`10 RPM`**, **`100 RPD`**, **`8,000 TPM`**, and **`200,000 TPD`** at the organization level (the eval harness paces calls inside a sliding 60 s window and excludes pacing waits from reported latency).
 - **Refund cases not rerun live after freight fix:** The `fix/freight-claim` bug fix is merged and covered by mocked unit tests (`74` passing), but the live refund evaluation cases were not rerun afterward.
