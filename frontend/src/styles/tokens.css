@@ -1,0 +1,53 @@
+:root {
+  /* Core palette (from .agents/rules/frontend.md) */
+  --color-page: #faf8ff;
+  --color-surface: #ffffff;
+  --color-sidebar: #0f2d5e;
+  --color-sidebar-hover: #173d7d;
+  --color-sidebar-active: #1e4b94;
+  --color-sidebar-text: #ffffff;
+  --color-sidebar-muted: #cbd5e1;
+  --color-action: #1d4ed8;
+  --color-action-hover: #1e40af;
+  --color-text: #0f172a;
+  --color-muted: #64748b;
+  --color-border: #e2e8f0;
+  --color-surface-subtle: #f1f5f9;
+
+  /* Status colors (only for status badges, alerts, and feedback) */
+  --color-success-bg: #dcfce7;
+  --color-success-text: #166534;
+  --color-warning-bg: #fef3c7;
+  --color-warning-text: #92400e;
+  --color-danger-bg: #fee2e2;
+  --color-danger-text: #991b1b;
+  --color-danger-solid: #b91c1c;
+  --color-danger-solid-hover: #991b1b;
+  --color-info-bg: #eff6ff;
+  --color-info-text: #1e40af;
+
+  /* Typography */
+  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Spacing & Layout */
+  --sidebar-width: 260px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radii & Shadows */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 9999px;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.14);
+
+  /* Motion (only on user action) */
+  --transition-fast: 140ms ease-out;
+}
