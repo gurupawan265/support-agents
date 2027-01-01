@@ -13,6 +13,7 @@ from fastapi.responses import RedirectResponse
 from support_system.agents.workflow import SupportWorkflow
 from support_system.config import Settings, load_settings
 from support_system.db.refunds_db import DEFAULT_REFUNDS_DB_PATH, init_refunds_db
+from support_system.ui.api import build_api_router
 from support_system.ui.approver_app import build_approver_router
 from support_system.ui.customer_app import build_customer_router
 from support_system.ui.security import UISessionStore, make_mock_agent_runner
@@ -66,6 +67,17 @@ def create_ui_app(
     app.include_router(
         build_approver_router(
             refunds_db_path=refunds_db_path,
+            sessions=sessions,
+            approver_username=eff_user,
+            approver_password_hash=eff_hash,
+            mock_mode=use_mock,
+        )
+    )
+    app.include_router(
+        build_api_router(
+            settings=settings,
+            refunds_db_path=refunds_db_path,
+            workflow=wf,
             sessions=sessions,
             approver_username=eff_user,
             approver_password_hash=eff_hash,
