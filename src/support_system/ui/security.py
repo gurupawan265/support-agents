@@ -47,6 +47,7 @@ class CustomerUIState:
     active_tab: str = "chat"
     next_turn_id: str = field(default_factory=lambda: secrets.token_urlsafe(12))
     processed_turn_ids: set[str] = field(default_factory=set)
+    chat_turn_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def consume_turn_id(self, turn_id: str | None) -> bool:
         """Return True the first time a `turn_id` is submitted, False on replay/double-submit."""
