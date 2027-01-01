@@ -269,3 +269,15 @@
   border-color: var(--color-action);
   box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.14);
 }
+
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.grow { flex: 1; min-width: 180px; }
+.row input.grow { padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 10px; font: inherit; }
+.chat-log { display: flex; flex-direction: column; gap: 8px; max-height: 55vh; overflow-y: auto; }
+.bubble { max-width: 80%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bubble-user { align-self: flex-end; background: #dbeafe; color: #0f172a; }
+.bubble-assistant { align-self: flex-start; background: #f1f5f9; color: #0f172a; }
+.units { border: 0; padding: 0; margin: 12px 0 0; display: flex; flex-wrap: wrap; gap: 12px; }
+.units legend { margin-bottom: 4px; }
+.transcript { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.error-text { color: var(--color-danger-solid); }

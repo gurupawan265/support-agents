@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import sqlite3
 import time
 from pathlib import Path
@@ -37,8 +38,10 @@ from starlette.responses import JSONResponse
 
 from support_system.a2a_escalation.tickets_db import (
     DEFAULT_TICKETS_DB_PATH,
+    close_ticket,
     create_ticket_idempotent,
     init_tickets_db,
+    list_tickets,
 )
 from support_system.agents.llm import make_litellm_model, sanitize_untrusted
 from support_system.config import Settings, load_settings
@@ -60,6 +63,14 @@ class EscalationTaskRequest(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=200)
     order_id: str | None = None
     refund_id: str | None = None
+    transcript: str | None = Field(default=None, max_length=4000)
+
+
+class CloseTicketRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    closed_by: str = Field(min_length=1, max_length=128)
+    resolution_note: str = Field(min_length=1, max_length=500)
 
 
 def _template_summary(req: EscalationTaskRequest) -> str:
@@ -221,6 +232,7 @@ class EscalationA2AAgent(BaseAgent):
             summary=summary,
             order_id=req.order_id,
             refund_id=req.refund_id,
+            transcript=req.transcript,
         )
         yield self._json_event(
             ctx,
@@ -301,6 +313,32 @@ def create_a2a_app(
         summarizer=summarizer,
     )
     a2a_app = to_a2a(agent, host=host, port=port, protocol="http")
+
+    # Staff queue API. This service stays the only owner of `tickets.sqlite`;
+    # the same bearer middleware below protects these routes.
+    async def get_tickets(request: Request) -> JSONResponse:
+        status = request.query_params.get("status", "open")
+        if status not in ("open", "closed"):
+            return JSONResponse({"detail": "Invalid status."}, status_code=400)
+        return JSONResponse({"tickets": list_tickets(tickets_db_path, status=status)})
+
+    async def post_close(request: Request) -> JSONResponse:
+        try:
+            body = CloseTicketRequest.model_validate(await request.json())
+        except ValueError:
+            return JSONResponse({"detail": "A closing note and staff name are required."}, status_code=400)
+        ticket_id = request.path_params["ticket_id"]
+        if not close_ticket(
+            tickets_db_path,
+            ticket_id=ticket_id,
+            closed_by=body.closed_by,
+            resolution_note=body.resolution_note,
+        ):
+            return JSONResponse({"detail": "Ticket not found or already closed."}, status_code=409)
+        return JSONResponse({"ticket_id": ticket_id, "status": "closed"})
+
+    a2a_app.add_route("/tickets", get_tickets, methods=["GET"])
+    a2a_app.add_route("/tickets/{ticket_id}/close", post_close, methods=["POST"])
     a2a_app.add_middleware(BearerAuthMiddleware, expected_token=expected_token)
     return a2a_app
 
@@ -308,6 +346,7 @@ def create_a2a_app(
 def main() -> int:
     settings = load_settings()
     app = create_a2a_app(settings=settings, host="127.0.0.1", port=8001)
+    logging.basicConfig(level=settings.log_level)
     uvicorn.run(app, host="127.0.0.1", port=8001)
     return 0
 

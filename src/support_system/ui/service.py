@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from support_system.agents.workflow import SupportWorkflow, WorkflowResult
+from support_system.agents.workflow import SupportWorkflow, WorkflowResult, format_transcript
 from support_system.config import Settings
 from support_system.rag.policy_retriever import load_policy_chunks
 from support_system.rules.refund_rules import (
@@ -338,6 +338,7 @@ async def perform_customer_appeal(
         message=f"Customer appealed rejected refund {refund_id}.",
         order_id=match["order_id"],
         refund_id=refund_id,
+        **({"transcript": format_transcript(state.chat_history)} if state.chat_history else {}),
     )
     ok = bool(esc.ok and esc.ticket_id)
     ticket_id = esc.ticket_id if ok else None

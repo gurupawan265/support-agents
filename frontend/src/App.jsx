@@ -9,6 +9,7 @@ import { LoginPage } from './pages/LoginPage.jsx';
 import { NotFoundPage } from './pages/NotFoundPage.jsx';
 import { RefundPage } from './pages/RefundPage.jsx';
 import { RefundsPage } from './pages/RefundsPage.jsx';
+import { TicketsPage } from './pages/TicketsPage.jsx';
 
 export function App() {
   return (
@@ -74,6 +75,22 @@ export function App() {
               render={(session) => (
                 <ApproverLayout session={session}>
                   <ApproverPage session={session} />
+                </ApproverLayout>
+              )}
+            />
+          }
+        />
+
+        <Route
+          path="/approver/tickets"
+          element={
+            <ProtectedRoute
+              scope="approver"
+              endpoint="/api/approver/session"
+              loginPath="/approver/login"
+              render={(session) => (
+                <ApproverLayout session={session}>
+                  <TicketsPage />
                 </ApproverLayout>
               )}
             />

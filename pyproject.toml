@@ -13,6 +13,7 @@ dependencies = [
     "fastapi==0.168.4",
     "fastembed==0.10.0",
     "google-adk==2.17.1",
+    "httpx==0.29.0",
     "jinja2==3.1.6",
     "litellm==1.106.2",
     "mcp==2.4.1",

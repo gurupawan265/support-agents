@@ -59,6 +59,7 @@ class A2AEscalationClient:
         order_id: str | None = None,
         refund_id: str | None = None,
         idempotency_key: str | None = None,
+        transcript: str | None = None,
     ) -> EscalationResult:
         # Caller may supply a fixed `idempotency_key` when retrying the same request;
         # new complaints get a fresh key so they are never swallowed as duplicates.
@@ -70,6 +71,7 @@ class A2AEscalationClient:
             "idempotency_key": key,
             "order_id": order_id,
             "refund_id": refund_id,
+            "transcript": transcript[-4000:] if transcript else None,
         }
         headers = {"Authorization": f"Bearer {self.s2s_token}"}
         agent_card_url = f"{self.base_url}{AGENT_CARD_WELL_KNOWN_PATH}"

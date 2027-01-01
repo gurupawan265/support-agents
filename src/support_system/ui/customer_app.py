@@ -124,8 +124,11 @@ def build_customer_router(
             state.active_tab = "chat"
             return RedirectResponse(url="/customer", status_code=303)
 
+        history = list(state.chat_history)
         state.chat_history.append({"role": "user", "text": message})
-        res = await workflow.handle_message(session=state.session, user_message=message)
+        res = await workflow.handle_message(
+            session=state.session, user_message=message, history=history
+        )
         state.chat_history.append({"role": "assistant", "text": res.answer})
         if res.preview_id:
             state.active_preview_id = res.preview_id
